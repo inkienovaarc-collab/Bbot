@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+DB_PATH = Path(os.environ.get("BBOT_DB_PATH", "data/bbot.sqlite3"))
+
+
+def now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def connect():
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=20)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db():
+    with connect() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS campaigns (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, product TEXT NOT NULL, specs TEXT DEFAULT '', target_count INTEGER NOT NULL,
+          location TEXT DEFAULT '', moq TEXT DEFAULT '', requirements TEXT DEFAULT '', company TEXT NOT NULL,
+          contact_name TEXT NOT NULL, reply_email TEXT NOT NULL, phone TEXT DEFAULT '', country TEXT DEFAULT '',
+          inquiry_message TEXT NOT NULL, purchasing_info TEXT DEFAULT '', submission_authorized INTEGER NOT NULL DEFAULT 0,
+          state TEXT NOT NULL DEFAULT 'CREATED', stage TEXT DEFAULT 'Idle', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          error TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS suppliers (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          name TEXT NOT NULL, profile_url TEXT NOT NULL, website_url TEXT DEFAULT '', contact_page_url TEXT DEFAULT '',
+          inquiry_form_url TEXT DEFAULT '', country TEXT DEFAULT '', contact_email TEXT DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'DISCOVERED', submission_timestamp TEXT DEFAULT '', submission_confirmation TEXT DEFAULT '',
+          error TEXT DEFAULT '', stage TEXT DEFAULT '', form_map TEXT DEFAULT '{}', attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          UNIQUE(campaign_id, profile_url)
+        );
+        CREATE TABLE IF NOT EXISTS events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL, timestamp TEXT NOT NULL, level TEXT NOT NULL,
+          stage TEXT NOT NULL, message TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_suppliers_campaign ON suppliers(campaign_id);
+        CREATE INDEX IF NOT EXISTS idx_events_campaign ON events(campaign_id, id);
+        """)
+        columns = {row[1] for row in c.execute("PRAGMA table_info(suppliers)")}
+        if "attempts" not in columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+
+
+def rowdict(row):
+    if row is None: return None
+    d = dict(row)
+    if "form_map" in d:
+        try: d["form_map"] = json.loads(d["form_map"] or "{}")
+        except Exception: d["form_map"] = {}
+    if "submission_authorized" in d: d["submission_authorized"] = bool(d["submission_authorized"])
+    return d
+
+
+def log(campaign_id: str, message: str, stage: str = "", level: str = "INFO", supplier_id: int | None = None):
+    with connect() as c:
+        c.execute("INSERT INTO events(campaign_id,supplier_id,timestamp,level,stage,message) VALUES(?,?,?,?,?,?)",
+                  (campaign_id, supplier_id, now(), level, stage, message))
+        c.execute("UPDATE campaigns SET stage=?,updated_at=? WHERE id=?", (stage or "Idle", now(), campaign_id))
+
+
+def campaign(campaign_id: str):
+    with connect() as c:
+        return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
+
+
+def suppliers(campaign_id: str):
+    with connect() as c:
+        return [rowdict(r) for r in c.execute("SELECT * FROM suppliers WHERE campaign_id=? ORDER BY id", (campaign_id,))]
+
+
+def update_supplier(supplier_id: int, **fields: Any):
+    allowed = {"name", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts"}
+    fields = {k: (json.dumps(v, ensure_ascii=False) if k == "form_map" else v) for k, v in fields.items() if k in allowed}
+    if not fields: return
+    fields["updated_at"] = now()
+    sql = ",".join(f"{key}=?" for key in fields)
+    with connect() as c: c.execute(f"UPDATE suppliers SET {sql} WHERE id=?", (*fields.values(), supplier_id))
+
+
+def get_supplier(supplier_id: int):
+    with connect() as c:
+        return rowdict(c.execute("SELECT * FROM suppliers WHERE id=?", (supplier_id,)).fetchone())
+
+
+def stats(campaign_id: str):
+    with connect() as c:
+        rows = c.execute("SELECT status,COUNT(*) n FROM suppliers WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
+    by = {r["status"]: r["n"] for r in rows}
+    return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED")),
+            "submitted": by.get("SUBMITTED", 0), "unconfirmed": by.get("SUBMISSION_UNCONFIRMED", 0),
+            "skipped": by.get("SKIPPED", 0), "errors": by.get("FAILED", 0) + by.get("HUMAN_VERIFICATION_REQUIRED", 0),
+            "by_status": by}
+
+
+def set_campaign_state(campaign_id: str, state: str, error: str = ""):
+    with connect() as c:
+        c.execute("UPDATE campaigns SET state=?,error=?,updated_at=? WHERE id=?", (state, error[:1000], now(), campaign_id))

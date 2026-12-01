@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bbot · Supplier Outreach</title><link rel="stylesheet" href="/static/style.css"></head>
+<body><div class="layout">
+<aside class="sidebar"><div class="brand"><span class="mark">B</span><div><b>bbot</b><small>PROXIMA GROUP</small></div></div><div class="side-label">WORKSPACE</div><button class="side-item active" id="navCampaigns">▦ &nbsp; Campaigns</button><div class="sidebar-note"><span class="pulse"></span> Local automation engine<br><small>Playwright · SQLite</small></div><div class="side-foot">Responsible outreach<br><small>Review before every send</small></div></aside>
+<main class="main"><header class="topbar"><div><span class="crumb">OPERATIONS /</span> <strong>Supplier sourcing</strong></div><div class="topright"><span class="secure">●&nbsp; Submission authorization required</span><span class="avatar">PG</span></div></header>
+<section class="content"><div class="heading-row"><div><div class="eyebrow">PROCUREMENT AUTOMATION</div><h1>Supplier campaigns</h1><p class="sub">Discover suppliers, inspect inquiry channels, and prepare outreach for review.</p></div><button class="primary" id="newCampaign">＋ New campaign</button></div>
+<div id="alert" class="alert hidden"></div>
+<div id="campaignListView"><div class="summary-strip"><div><span class="summary-dot"></span><span id="campaignCount">0 campaigns</span></div><span>Live results from the local database</span></div><div id="campaigns" class="campaign-grid"><div class="empty"><div class="empty-icon">⌕</div><b>No campaigns yet</b><p>Create a campaign to begin supplier discovery.</p><button class="secondary" id="emptyNew">Create campaign</button></div></div></div>
+<section id="detailView" class="hidden"></section>
+</section></main></div>
+<div class="modal hidden" id="modal"><div class="modal-card"><div class="modal-head"><div><div class="eyebrow">CAMPAIGN CONFIGURATION</div><h2>New sourcing campaign</h2></div><button class="icon-btn" id="closeModal">×</button></div><form id="campaignForm"><div class="form-grid">
+<label class="span2">Campaign name<input name="name" required maxlength="100" placeholder="e.g. Q1 industrial valve sourcing"></label>
+<label>Product or search phrase<input name="product" required minlength="2" placeholder="Stainless steel ball valve"></label><label>Supplier target<input name="target_count" type="number" min="1" max="50" value="3" required></label>
+<label class="span2">Product specifications<textarea name="specs" rows="2" placeholder="Material, dimensions, standards…"></textarea></label>
+<label>Preferred supplier location<input name="location" placeholder="Optional"></label><label>MOQ / target quantity<input name="moq" placeholder="Optional; not invented"></label>
+<label class="span2">Additional supplier requirements<textarea name="requirements" rows="2" placeholder="Certifications or other criteria (optional)"></textarea></label>
+<div class="section-break span2">INQUIRY IDENTITY</div><label>Company<input name="company" value="Proxima Group" required></label><label>Contact name<input name="contact_name" required></label><label>Reply email<input name="reply_email" type="email" required></label><label>Phone (optional)<input name="phone"></label><label>Country (optional)<input name="country"></label>
+<label class="span2">Inquiry message<textarea name="inquiry_message" rows="4" required placeholder="Introduce your interest and request a quotation. Do not include unverified commitments."></textarea></label><label class="span2">Additional purchasing information<textarea name="purchasing_info" rows="2" placeholder="Optional purchasing context"></textarea></label>
+<label class="authbox span2"><input type="checkbox" name="submission_authorized"><span><b>Authorize external inquiry submissions for this campaign</b><small>Off by default. Even when enabled, every supplier requires an individual confirmation before submission.</small></span></label>
+</div><div class="modal-actions"><button type="button" class="secondary" id="cancelModal">Cancel</button><button class="primary" type="submit" id="saveCampaign">Save campaign</button></div></form></div></div>
+<script src="/static/app.js" defer></script></body></html>

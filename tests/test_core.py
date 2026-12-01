@@ -1,0 +1,78 @@
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from app import db
+from app.engine import _is_mic, _message, _profile_url, _public_email, _safe_public_url, submit_one
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_path = db.DB_PATH
+        db.DB_PATH = Path(self.tmp.name) / "test.sqlite3"
+        db.init_db()
+        with db.connect() as c:
+            c.execute("""INSERT INTO campaigns(id,name,product,target_count,company,contact_name,reply_email,inquiry_message,created_at,updated_at)
+            VALUES('c1','Campaign','steel valves',3,'Proxima Group','A. Buyer','buyer@example.org','Please quote the item.',?,?)""", (db.now(), db.now()))
+
+    def tearDown(self):
+        db.DB_PATH = self.old_path
+        self.tmp.cleanup()
+
+    def test_real_domain_and_profile_filtering(self):
+        self.assertTrue(_is_mic("https://www.made-in-china.com/company-abc.html"))
+        self.assertTrue(_profile_url("https://www.made-in-china.com/company-abc.html"))
+        self.assertFalse(_profile_url("https://www.made-in-china.com/product-abc.html"))
+        self.assertFalse(_is_mic("https://made-in-china.com.attacker.example/company-abc"))
+
+    def test_navigation_rejects_private_hosts_and_non_web_protocols(self):
+        self.assertFalse(_safe_public_url("http://127.0.0.1/admin"))
+        self.assertFalse(_safe_public_url("http://192.168.0.1/"))
+        self.assertFalse(_safe_public_url("http://localhost/"))
+        self.assertFalse(_safe_public_url("file:///etc/passwd"))
+        self.assertTrue(_safe_public_url("https://vendor.example/contact"))
+
+    def test_email_only_from_public_page_text(self):
+        self.assertEqual(_public_email("Sales contact: info@vendor.example"), "info@vendor.example")
+        self.assertEqual(_public_email("No email listed"), "")
+
+    def test_inquiry_message_preserves_user_text_and_only_user_details(self):
+        c = db.campaign("c1")
+        message = _message(c)
+        self.assertIn("Proxima Group represents a purchasing client", message)
+        self.assertIn("steel valves", message)
+        self.assertIn("Please quote the item.", message)
+        self.assertNotIn("confirmed order", message.lower())
+
+    def test_supplier_record_persistence_and_duplicate_key(self):
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Vendor", "https://www.made-in-china.com/company-vendor.html", "DISCOVERED", db.now(), db.now()))
+            c.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Vendor duplicate", "https://www.made-in-china.com/company-vendor.html", "DISCOVERED", db.now(), db.now()))
+        records = db.suppliers("c1")
+        self.assertEqual(len(records), 1)
+        db.update_supplier(records[0]["id"], status="WEBSITE_NOT_FOUND", error="No official site")
+        self.assertEqual(db.get_supplier(records[0]["id"])["status"], "WEBSITE_NOT_FOUND")
+        self.assertEqual(db.stats("c1")["processed"], 1)
+
+    def test_duplicate_successful_supplier_cannot_be_submitted_again(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET submission_authorized=1 WHERE id='c1'")
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Already contacted", "https://www.made-in-china.com/company-done.html", "SUBMITTED", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        with self.assertRaisesRegex(ValueError, "never retried"):
+            asyncio.run(submit_one(sid))
+
+    def test_event_log_is_persistent(self):
+        db.log("c1", "Saved event", "TEST")
+        with db.connect() as c:
+            row = c.execute("SELECT * FROM events WHERE campaign_id='c1'").fetchone()
+        self.assertEqual(row["message"], "Saved event")
+
+
+if __name__ == "__main__":
+    unittest.main()
