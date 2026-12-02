@@ -60,6 +60,36 @@ def _public_email(page_text: str, exclude: tuple[str, ...] = ()) -> str:
     return next((x for x in found if x.lower() not in excluded and not any(t in x.lower() for t in ("example.", "@domain.com"))), "")
 
 
+_CONTACT_LABELS = {
+    "contact_person": r"contact\s+(?:person|name)|person\s+in\s+charge|name\s+of\s+contact",
+    "position": r"(?:job\s+)?title|position",
+    "mobile": r"mobile(?:\s+phone)?|cell(?:ular)?(?:\s+phone)?",
+    "phone": r"telephone(?:\s+number)?|tel(?:\s*(?:no\.?|number))?|office\s+phone|phone(?:\s+number)?",
+    "fax": r"fax(?:\s+number)?",
+    "address": r"(?:company|business|office|street)?\s*address",
+}
+
+
+def _extract_contact_details(page_text: str) -> dict[str, str]:
+    """Extract only explicitly labeled public contact values from visible page text."""
+    lines = [re.sub(r"\s+", " ", line).strip() for line in page_text.splitlines()]
+    details = {}
+    for key, label_pattern in _CONTACT_LABELS.items():
+        for index, line in enumerate(lines):
+            match = re.match(rf"^(?:{label_pattern})\s*[:：]\s*(.*?)\s*$", line, re.IGNORECASE)
+            value = match.group(1).strip() if match else ""
+            bare_label = re.fullmatch(rf"(?:{label_pattern})\s*[:：]?", line, re.IGNORECASE)
+            if (match and not value) or (not match and bare_label):
+                value = next((candidate for candidate in lines[index + 1:] if candidate), "")
+                if any(re.fullmatch(rf"(?:{pattern})\s*[:：]?", value, re.IGNORECASE) for pattern in _CONTACT_LABELS.values()):
+                    value = ""
+            value = re.sub(r"\s+", " ", value).strip(" :：")
+            if value and len(value) <= 250 and not re.fullmatch(r"(?:unknown|n/?a|not available|none|[-—])", value, re.IGNORECASE):
+                details[key] = value
+                break
+    return details
+
+
 def _message(c: dict) -> str:
     custom = (c.get("inquiry_message") or "").strip()
     body = (f"Hello,\n\n{c.get('company') or 'Proxima Group'} represents a purchasing client interested in {c.get('product')}. Please share your quotation, product details, lead time, and applicable minimum order quantity.\n\n" + custom).strip()
@@ -121,7 +151,10 @@ async def _supplier_result_rows(page) -> list[dict]:
                     if len(name) < 3:
                         name = (await anchor.get_attribute("title") or await anchor.get_attribute("aria-label") or "").strip()
                     if len(name) < 3 or len(name) > 180 or any(action in name.lower() for action in ("contact now", "contact us", "contact supplier", "send inquiry")): continue
-                    best = {"name": name, "profile_url": href.split("#")[0], "control_index": i}
+                    raw_contact_target = await control.get_attribute("href") or ""
+                    contact_target = urljoin(page.url, raw_contact_target) if raw_contact_target else ""
+                    if not _safe_public_url(contact_target) or contact_target.split("#", 1)[0] == page.url.split("#", 1)[0]: contact_target = ""
+                    best = {"name": name, "profile_url": href.split("#")[0], "contact_now_target_url": contact_target, "control_index": i}
                     break
                 if best: break
             if best:
@@ -398,14 +431,21 @@ async def run_campaign(campaign_id: str):
             db.log(campaign_id, f"Supplier List result page inspected: {len(discovered_rows)} visible Contact Now supplier cards paired with supplier storefront links", "DISCOVERY")
             if not discovered_rows:
                 db.log(campaign_id, "No supplier result card with a visible Contact Now control and a Made-in-China supplier storefront link was detected. No unrelated links were opened.", "DISCOVERY", "WARNING")
-            known_names = {re.sub(r"\W+", " ", s["name"].lower()).strip() for s in db.suppliers(campaign_id)}
+            existing_suppliers = db.suppliers(campaign_id)
+            known_names = {re.sub(r"\W+", " ", s["name"].lower()).strip() for s in existing_suppliers}
+            existing_by_profile = {s["profile_url"].rstrip("/").lower(): s for s in existing_suppliers}
             for row in discovered_rows[:max(c["target_count"] * 4, c["target_count"])]:
                 normalized_name = re.sub(r"\W+", " ", row["name"].lower()).strip()
-                if normalized_name in known_names: continue
+                if normalized_name in known_names:
+                    existing = existing_by_profile.get(row["profile_url"].rstrip("/").lower())
+                    target = row.get("contact_now_target_url", "")
+                    if existing and target and not existing.get("contact_now_target_url"):
+                        db.update_supplier(existing["id"], contact_now_target_url=target)
+                    continue
                 known_names.add(normalized_name)
                 with db.connect() as conn:
-                    cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                        (campaign_id, row["name"], row["profile_url"], "DISCOVERED", "Supplier List Contact Now result discovered", db.now(), db.now()))
+                    cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,contact_now_target_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                        (campaign_id, row["name"], row["profile_url"], row.get("contact_now_target_url", ""), "DISCOVERED", "Supplier List Contact Now result discovered", db.now(), db.now()))
                     inserted = cur.rowcount
                 if inserted: db.log(campaign_id, f"Discovered supplier result: {row['name']}", "DISCOVERY")
             existing = db.suppliers(campaign_id)
@@ -441,7 +481,12 @@ async def run_campaign(campaign_id: str):
                     public_email = _public_email(profile_text, (c.get("reply_email", ""),))
                     country_match = re.search(r"(?im)(?:country(?:\s*/\s*region)?|location)\s*[:：]\s*([A-Za-z][A-Za-z .-]{1,45})", profile_text)
                     supplier_country = country_match.group(1).strip()[:100] if country_match else ""
-                    db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email, country=supplier_country, stage="Contact Now page opened")
+                    contact_details = _extract_contact_details(profile_text)
+                    if public_email: contact_details["email"] = public_email
+                    if supplier_country: contact_details["country"] = supplier_country
+                    db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email,
+                                       country=supplier_country, contact_details=contact_details, stage="Contact Now page opened")
+                    db.log(campaign_id, f"Made-in-China Contact Now page opened; captured {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
                     website_control, _website_href = await _official_website_link(contact_page)
                     if website_control is None:
                         db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, stage="External Website link not found")
@@ -473,6 +518,7 @@ async def run_campaign(campaign_id: str):
                         if _is_mic(form_page.url) or _host(form_page.url) != _host(homepage):
                             raise RuntimeError("Contact Us navigation left the supplier's official website domain")
                         contact_form_url = form_page.url
+                        db.update_supplier(sid, inquiry_form_url=contact_form_url)
                         db.log(campaign_id, f"Clicked the official site's Contact Us / inquiry navigation: {contact_form_url}", "OFFICIAL_CONTACT", supplier_id=sid)
                     else:
                         db.update_supplier(sid, status="FORM_NOT_FOUND", website_url=website, contact_page_url=contact_url, stage="Official Contact Us link not found", error="No same-domain Contact Us, inquiry, enquiry, sales, or quote navigation was identified")

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _is_exact_website_control, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, submit_one
+from app.engine import _extract_contact_details, _is_exact_website_control, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -52,6 +52,24 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(_public_email("No email listed"), "")
         self.assertEqual(_public_email("From: buyer@client.test; Sales: sales@vendor.test", ("buyer@client.test",)), "sales@vendor.test")
 
+    def test_labeled_public_supplier_contact_details(self):
+        text = """Contact Person:
+Alice Chen
+Position: Sales Manager
+Telephone: +86 532 555 0100
+Mobile Phone: +86 138 0000 0000
+Fax: +86 532 555 0101
+Company Address: Building 4, Qingdao, China
+Unlabeled marketing copy that must not be treated as contact data."""
+        details = _extract_contact_details(text)
+        self.assertEqual(details["contact_person"], "Alice Chen")
+        self.assertEqual(details["position"], "Sales Manager")
+        self.assertEqual(details["phone"], "+86 532 555 0100")
+        self.assertEqual(details["mobile"], "+86 138 0000 0000")
+        self.assertEqual(details["fax"], "+86 532 555 0101")
+        self.assertEqual(details["address"], "Building 4, Qingdao, China")
+        self.assertNotIn("marketing", " ".join(details.values()).lower())
+
     def test_inquiry_message_preserves_user_text_and_only_user_details(self):
         c = db.campaign("c1")
         message = _message(c)
@@ -68,8 +86,13 @@ class CoreTests(unittest.TestCase):
                       ("c1", "Vendor duplicate", "https://www.made-in-china.com/company-vendor.html", "DISCOVERED", db.now(), db.now()))
         records = db.suppliers("c1")
         self.assertEqual(len(records), 1)
-        db.update_supplier(records[0]["id"], status="WEBSITE_NOT_FOUND", error="No official site")
-        self.assertEqual(db.get_supplier(records[0]["id"])["status"], "WEBSITE_NOT_FOUND")
+        db.update_supplier(records[0]["id"], status="WEBSITE_NOT_FOUND", error="No official site",
+                           contact_now_target_url="https://www.made-in-china.com/contact/vendor",
+                           contact_details={"contact_person": "Vendor Contact", "phone": "+86 123"})
+        saved = db.get_supplier(records[0]["id"])
+        self.assertEqual(saved["status"], "WEBSITE_NOT_FOUND")
+        self.assertEqual(saved["contact_details"]["phone"], "+86 123")
+        self.assertTrue(saved["contact_now_target_url"].endswith("/contact/vendor"))
         self.assertEqual(db.stats("c1")["processed"], 1)
 
     def test_duplicate_successful_supplier_cannot_be_submitted_again(self):

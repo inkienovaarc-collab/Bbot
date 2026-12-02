@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import json
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -188,7 +189,9 @@ def events(cid: str, after: int = 0):
 def export_csv(cid: str):
     if not db.campaign(cid): raise HTTPException(404,"Campaign not found")
     rows=db.suppliers(cid)
-    columns=["id","name","profile_url","website_url","contact_page_url","inquiry_form_url","country","contact_email","status","submission_timestamp","submission_confirmation","error","stage"]
+    columns=["id","name","profile_url","contact_now_target_url","website_url","contact_page_url","inquiry_form_url","country","contact_email","contact_details","status","submission_timestamp","submission_confirmation","error","stage"]
     output=io.StringIO(); writer=csv.DictWriter(output,fieldnames=columns,extrasaction="ignore"); writer.writeheader()
-    for row in rows: writer.writerow(row)
+    for row in rows:
+        row["contact_details"] = json.dumps(row.get("contact_details") or {}, ensure_ascii=False)
+        writer.writerow(row)
     return Response(output.getvalue(), media_type="text/csv", headers={"Content-Disposition":f'attachment; filename="bbot-{cid}.csv"'})

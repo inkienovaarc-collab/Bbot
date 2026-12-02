@@ -42,8 +42,8 @@ def init_db():
         );
         CREATE TABLE IF NOT EXISTS suppliers (
           id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
-          name TEXT NOT NULL, profile_url TEXT NOT NULL, website_url TEXT DEFAULT '', contact_page_url TEXT DEFAULT '',
-          inquiry_form_url TEXT DEFAULT '', country TEXT DEFAULT '', contact_email TEXT DEFAULT '',
+          name TEXT NOT NULL, profile_url TEXT NOT NULL, contact_now_target_url TEXT DEFAULT '', website_url TEXT DEFAULT '', contact_page_url TEXT DEFAULT '',
+          inquiry_form_url TEXT DEFAULT '', country TEXT DEFAULT '', contact_email TEXT DEFAULT '', contact_details TEXT DEFAULT '{}',
           status TEXT NOT NULL DEFAULT 'DISCOVERED', submission_timestamp TEXT DEFAULT '', submission_confirmation TEXT DEFAULT '',
           error TEXT DEFAULT '', stage TEXT DEFAULT '', form_map TEXT DEFAULT '{}', attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           UNIQUE(campaign_id, profile_url)
@@ -59,6 +59,10 @@ def init_db():
         columns = {row[1] for row in c.execute("PRAGMA table_info(suppliers)")}
         if "attempts" not in columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        if "contact_details" not in columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN contact_details TEXT NOT NULL DEFAULT '{}'")
+        if "contact_now_target_url" not in columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN contact_now_target_url TEXT NOT NULL DEFAULT ''")
         campaign_columns = {row[1] for row in c.execute("PRAGMA table_info(campaigns)")}
         if "show_browser" not in campaign_columns:
             c.execute("ALTER TABLE campaigns ADD COLUMN show_browser INTEGER NOT NULL DEFAULT 0")
@@ -67,9 +71,10 @@ def init_db():
 def rowdict(row):
     if row is None: return None
     d = dict(row)
-    if "form_map" in d:
-        try: d["form_map"] = json.loads(d["form_map"] or "{}")
-        except Exception: d["form_map"] = {}
+    for field in ("form_map", "contact_details"):
+        if field in d:
+            try: d[field] = json.loads(d[field] or "{}")
+            except Exception: d[field] = {}
     if "submission_authorized" in d: d["submission_authorized"] = bool(d["submission_authorized"])
     if "show_browser" in d: d["show_browser"] = bool(d["show_browser"])
     return d
@@ -100,8 +105,8 @@ def suppliers(campaign_id: str):
 
 
 def update_supplier(supplier_id: int, **fields: Any):
-    allowed = {"name", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts"}
-    fields = {k: (json.dumps(v, ensure_ascii=False) if k == "form_map" else v) for k, v in fields.items() if k in allowed}
+    allowed = {"name", "contact_now_target_url", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "contact_details", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts"}
+    fields = {k: (json.dumps(v, ensure_ascii=False) if k in ("form_map", "contact_details") else v) for k, v in fields.items() if k in allowed}
     if not fields: return
     fields["updated_at"] = now()
     sql = ",".join(f"{key}=?" for key in fields)

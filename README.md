@@ -38,7 +38,7 @@ With **Show live browser window** enabled, the browser worker supports both scre
 5. For an authorized campaign, explicitly click **Submit inquiry** for an individual supplier. A record becomes `SUBMITTED` only if a new success indicator appears after the click; otherwise it remains `SUBMISSION_UNCONFIRMED`.
 6. Export the campaign supplier report as CSV.
 
-Location preference is appended to the live search phrase. Freeform supplier requirements are included in the inquiry draft but are **not independently verified** by the current matching logic. Supplier location/contact email are recorded only when a simple public-page label or email pattern can be extracted; otherwise left blank.
+Location preference is appended to the live search phrase. The review table distinguishes the supplier storefront, the Made-in-China Contact Now destination (showing the resolved page or a clearly marked unverified link target), the official website, and the supplier's external Contact Us page. Contact person, title, phone, mobile, fax, address, email, and country are shown only when explicitly labeled or publicly present in the supplier's visible contact-page text; otherwise they remain blank/not captured. No supplier details are invented. Freeform supplier requirements are included in the inquiry draft but are **not independently verified** by the current matching logic.
 
 ## Components
 
