@@ -141,43 +141,73 @@ async def _find_supplier_contact_control(page, supplier: dict):
 
 
 async def _click_and_resolve_page(page, context, locator):
-    """Click visibly; return the popup page when the website opens a new tab."""
-    target = (await locator.get_attribute("target") or "").lower()
-    if target == "_blank":
-        try:
-            async with page.expect_popup(timeout=8000) as popup:
-                await locator.click(timeout=7000)
-            destination = await popup.value
-            try: await destination.wait_for_load_state("domcontentloaded", timeout=15000)
-            except PlaywrightTimeout: pass
-            return destination
-        except PlaywrightTimeout:
-            pass
+    """Click exactly once; return a popup page if one opens, otherwise the current page."""
     previous_url = page.url
-    await locator.click(timeout=7000)
-    try: await page.wait_for_url(lambda url: url != previous_url, timeout=12000)
+    previous_pages = set(context.pages)
+    popup_page = None
+    try:
+        async with page.expect_popup(timeout=3500) as popup:
+            await locator.click(timeout=7000)
+        popup_page = await popup.value
     except PlaywrightTimeout:
-        try: await page.wait_for_load_state("domcontentloaded", timeout=8000)
+        # The click already happened. Never click a second time just because no popup opened.
+        pass
+    if popup_page is None:
+        new_pages = [candidate for candidate in context.pages if candidate not in previous_pages]
+        if new_pages:
+            popup_page = new_pages[-1]
+    destination = popup_page or page
+    if destination is page and page.url != previous_url:
+        try: await page.wait_for_load_state("domcontentloaded", timeout=10000)
         except PlaywrightTimeout: pass
-    pages = context.pages
-    return pages[-1] if len(pages) > 1 and pages[-1] is not page else page
+    elif popup_page:
+        try: await popup_page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except PlaywrightTimeout: pass
+    return destination
+
+
+def _is_exact_website_control(text: str, aria: str = "", title: str = "") -> bool:
+    return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "website" for value in (text, aria, title))
 
 
 async def _official_website_link(page):
-    """Only accept a visibly labeled external Website/Official Site link on the MIC contact page."""
+    """Find the exact Website control in the Showroom row—not the adjacent MIC showroom URL."""
     await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-    links = page.locator("a[href^='http'],a[href^='/']")
-    for i in range(min(await links.count(), 800)):
-        el = links.nth(i)
+    showroom_labels = page.get_by_text(re.compile(r"^\s*Showroom\s*:?\s*$", re.I))
+    for label_index in range(min(await showroom_labels.count(), 20)):
+        label = showroom_labels.nth(label_index)
         try:
-            if not await el.is_visible(): continue
-            href = urljoin(page.url, await el.get_attribute("href") or "")
-            label = " ".join(((await el.inner_text(timeout=250)).strip(), await el.get_attribute("aria-label") or "", await el.get_attribute("title") or "")).lower()
-            if not any(word in label for word in ("website", "official site", "visit our site", "company website")): continue
-            if _is_mic(href) or not _safe_public_url(href): continue
-            host = _host(href)
-            if any(x in host for x in ("facebook.com", "linkedin.com", "youtube.com", "instagram.com", "twitter.com", "alibaba.com", "globalsources.com")): continue
-            return el, href
+            if not await label.is_visible(): continue
+            row = label
+            for _ in range(7):
+                row = row.locator("xpath=..").first
+                row_text = re.sub(r"\s+", " ", (await row.inner_text(timeout=350)).strip()).lower()
+                # Ensure we are in the actual Showroom value row, not a page-wide footer/container.
+                if "showroom" not in row_text or "website" not in row_text:
+                    continue
+                controls = row.locator("a,button,[role=button]")
+                for i in range(min(await controls.count(), 30)):
+                    control = controls.nth(i)
+                    if not await control.is_visible(): continue
+                    control_text = re.sub(r"\s+", " ", (await control.inner_text(timeout=250)).strip()).casefold()
+                    aria = (await control.get_attribute("aria-label") or "").strip().casefold()
+                    title = (await control.get_attribute("title") or "").strip().casefold()
+                    if not _is_exact_website_control(control_text, aria, title): continue
+                    raw_href = await control.get_attribute("href") or ""
+                    # Select by the exact visible Website control, never by the adjacent URL text.
+                    if raw_href:
+                        href = urljoin(page.url, raw_href)
+                        # Permit a MIC click-through URL on this exact Website control; the
+                        # navigation result is checked after clicking. Never select the adjacent
+                        # Showroom URL because its visible label is not exactly "Website".
+                        scheme = urlparse(href).scheme.lower()
+                        if scheme in ("http", "https") and not _safe_public_url(href): continue
+                        if scheme not in ("http", "https", "javascript"): continue
+                        host = _host(href)
+                        if any(x in host for x in ("facebook.com", "linkedin.com", "youtube.com", "instagram.com", "twitter.com", "alibaba.com", "globalsources.com")): continue
+                    else:
+                        href = ""
+                    return control, href
         except Exception: continue
     return None, ""
 

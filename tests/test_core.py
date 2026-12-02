@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _is_mic, _message, _profile_url, _public_email, _safe_public_url, submit_one
+from app.engine import _is_exact_website_control, _is_mic, _message, _profile_url, _public_email, _safe_public_url, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -35,6 +35,12 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(_safe_public_url("http://localhost/"))
         self.assertFalse(_safe_public_url("file:///etc/passwd"))
         self.assertTrue(_safe_public_url("https://vendor.example/contact"))
+
+    def test_exact_website_control_is_not_the_adjacent_showroom_url(self):
+        self.assertTrue(_is_exact_website_control(" Website "))
+        self.assertTrue(_is_exact_website_control("", aria="Website"))
+        self.assertFalse(_is_exact_website_control("https://bothfine.en.made-in-china.com"))
+        self.assertFalse(_is_exact_website_control("Mobile Site"))
 
     def test_email_only_from_public_page_text(self):
         self.assertEqual(_public_email("Sales contact: info@vendor.example"), "info@vendor.example")
