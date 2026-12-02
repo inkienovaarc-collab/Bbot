@@ -36,6 +36,7 @@ class CampaignIn(BaseModel):
     inquiry_message: str = Field(min_length=5, max_length=5000)
     purchasing_info: str = Field(default="", max_length=2500)
     submission_authorized: bool = False
+    show_browser: bool = False
 
 
 @asynccontextmanager
@@ -65,8 +66,8 @@ def create_campaign(payload: CampaignIn):
     cid = str(uuid.uuid4())
     created = db.now()
     with db.connect() as c:
-        c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,location,moq,requirements,company,contact_name,reply_email,phone,country,inquiry_message,purchasing_info,submission_authorized,state,stage,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,payload.contact_name,payload.reply_email,payload.phone,payload.country,payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized),"CREATED","Campaign saved",created,created))
+        c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,location,moq,requirements,company,contact_name,reply_email,phone,country,inquiry_message,purchasing_info,submission_authorized,show_browser,state,stage,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,payload.contact_name,payload.reply_email,payload.phone,payload.country,payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
     db.log(cid, "Campaign created and persisted", "CREATED")
     return db.campaign(cid)
 

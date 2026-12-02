@@ -37,7 +37,7 @@ def init_db():
           location TEXT DEFAULT '', moq TEXT DEFAULT '', requirements TEXT DEFAULT '', company TEXT NOT NULL,
           contact_name TEXT NOT NULL, reply_email TEXT NOT NULL, phone TEXT DEFAULT '', country TEXT DEFAULT '',
           inquiry_message TEXT NOT NULL, purchasing_info TEXT DEFAULT '', submission_authorized INTEGER NOT NULL DEFAULT 0,
-          state TEXT NOT NULL DEFAULT 'CREATED', stage TEXT DEFAULT 'Idle', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          show_browser INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'CREATED', stage TEXT DEFAULT 'Idle', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           error TEXT DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS suppliers (
@@ -59,6 +59,9 @@ def init_db():
         columns = {row[1] for row in c.execute("PRAGMA table_info(suppliers)")}
         if "attempts" not in columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+        campaign_columns = {row[1] for row in c.execute("PRAGMA table_info(campaigns)")}
+        if "show_browser" not in campaign_columns:
+            c.execute("ALTER TABLE campaigns ADD COLUMN show_browser INTEGER NOT NULL DEFAULT 0")
 
 
 def rowdict(row):
@@ -68,6 +71,7 @@ def rowdict(row):
         try: d["form_map"] = json.loads(d["form_map"] or "{}")
         except Exception: d["form_map"] = {}
     if "submission_authorized" in d: d["submission_authorized"] = bool(d["submission_authorized"])
+    if "show_browser" in d: d["show_browser"] = bool(d["show_browser"])
     return d
 
 

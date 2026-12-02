@@ -25,7 +25,7 @@ python -m playwright install chromium
 uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
-Open `http://localhost:8000` (or the hosted live-preview URL). The service exposes OpenAPI docs at `/api/docs`. If Chromium is absent, the worker records a `FAILED` campaign with the launch error; install Chromium before starting any live campaign. Target-site access may also be restricted by Made-in-China or supplier anti-automation rules.
+Open `http://localhost:8000` (or the hosted live-preview URL). The service exposes OpenAPI docs at `/api/docs`. To watch the interaction, enable **Show live browser window** when creating a campaign. Playwright then launches a non-headless Chromium window on the same computer/session where Uvicorn runs; it is a separate desktop window, not an embedded view in the dashboard. This is intended for a locally running server on an unlocked desktop. A remote/headless host may have no desktop display and therefore cannot show the window. If Chromium is absent, the worker records a `FAILED` campaign with the launch error; install Chromium before starting any live campaign. Target-site access may also be restricted by Made-in-China or supplier anti-automation rules.
 
 ## Workflow
 

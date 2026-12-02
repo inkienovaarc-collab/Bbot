@@ -213,7 +213,7 @@ async def run_campaign(campaign_id: str):
     if not c: return
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(headless=not c.get("show_browser", False))
             context = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="en-US")
             await context.route("**/*", _guard_route)
             page = await context.new_page()
@@ -400,7 +400,7 @@ async def submit_one(supplier_id: int):
     db.log(c["id"], "User explicitly authorized submission for this supplier. Opening saved supplier inquiry form.", "SUBMIT", supplier_id=supplier_id)
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
+            browser = await p.chromium.launch(headless=not c.get("show_browser", False))
             context = await browser.new_context()
             await context.route("**/*", _guard_route)
             page = await context.new_page()
