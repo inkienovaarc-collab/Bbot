@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
+from app.engine import _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -27,6 +27,11 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(_profile_url("https://chinahistar.en.made-in-china.com/"))
         self.assertTrue(_profile_url("https://chinahistar.en.made-in-china.com/contact-info.html"))
         self.assertFalse(_profile_url("https://trading.made-in-china.com/"))
+        self.assertFalse(_profile_url("https://ai.made-in-china.com/?uim_source=mic"))
+        self.assertFalse(_profile_url("https://www.made-in-china.com/company-search/hatch/1.html"))
+        self.assertFalse(_profile_url("https://chinamaygood.en.made-in-china.com/product/supplier-roof-hatch.html"))
+        self.assertTrue(_profile_url("https://www.made-in-china.com/company-botfine.html"))
+        self.assertEqual(_profile_key("https://juzhitrading.en.made-in-china.com/?utm_source=mic"), _profile_key("https://juzhitrading.en.made-in-china.com/"))
         self.assertFalse(_profile_url("https://www.made-in-china.com/product-abc.html"))
         self.assertFalse(_is_mic("https://made-in-china.com.attacker.example/company-abc"))
 

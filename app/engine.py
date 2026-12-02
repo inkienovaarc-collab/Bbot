@@ -42,17 +42,31 @@ async def _guard_route(route):
         await route.continue_()
 
 
+def _profile_key(url: str) -> str:
+    """Normalize a profile URL for re-identification, ignoring tracking query strings."""
+    try:
+        parsed = urlparse(url)
+        return f"{_host(url)}{re.sub(r'/+', '/', parsed.path or '/').rstrip('/') or '/'}".casefold()
+    except Exception:
+        return ""
+
+
 def _profile_url(url: str) -> bool:
     parsed = urlparse(url)
-    path, host = parsed.path.lower(), _host(url)
+    path, host = re.sub(r"/+", "/", parsed.path.lower()), _host(url)
     if not _is_mic(url): return False
-    # MIC supplier storefronts commonly live at a supplier-specific subdomain root,
-    # e.g. supplier.en.made-in-china.com/, rather than a /company/ path.
+    # Supplier storefronts commonly use a supplier-specific subdomain root.
+    # Exclude Made-in-China's own app/member/trading hosts, which are not suppliers.
     first_label = host.split(".", 1)[0]
-    is_supplier_subdomain = host not in ("made-in-china.com", "www.made-in-china.com") and first_label not in {"trading", "m", "mobile", "login", "member"} and ".made-in-china.com" in host
-    return (is_supplier_subdomain and path in ("", "/", "/index.html", "/contact-info.html")) or any(
-        word in path for word in ("company/", "company-", "company_", "company_profile", "supplier/", "supplier-", "supplier_", "showroom/", "catalog/")
-    )
+    reserved = {"ai", "trading", "m", "mobile", "login", "member", "supplier", "sourcing", "service"}
+    is_supplier_subdomain = host not in ("made-in-china.com", "www.made-in-china.com") and first_label not in reserved and ".made-in-china.com" in host
+    if is_supplier_subdomain and path in ("", "/", "/index.html", "/contact-info.html"):
+        return True
+    if re.match(r"^/company-(?!search(?:/|$))[^/]+", path): return True
+    if re.match(r"^/company(?:/|_|_profile)", path): return True
+    if re.match(r"^/supplier(?:/|[-_])", path): return True
+    if re.match(r"^/showroom/", path): return True
+    return bool(re.match(r"^/catalog/", path))
 
 
 def _public_email(page_text: str, exclude: tuple[str, ...] = ()) -> str:
@@ -158,8 +172,9 @@ async def _supplier_result_rows(page) -> list[dict]:
                     sponsored = True
                     break
             if sponsored: continue
-            profile_url = href.split("#", 1)[0].rstrip("/")
-            key = profile_url.lower()
+            parsed_profile = urlparse(href)
+            profile_url = parsed_profile._replace(query="", fragment="").geturl().rstrip("/")
+            key = _profile_key(profile_url)
             if key not in seen:
                 seen.add(key)
                 rows.append({"name": name, "profile_url": profile_url, "profile_link_index": i})
@@ -170,8 +185,8 @@ async def _supplier_result_rows(page) -> list[dict]:
 
 async def _find_supplier_profile_link(page, supplier: dict):
     """Re-identify the supplier's name/profile link. Never substitute Contact Now."""
-    wanted = supplier["profile_url"].rstrip("/").lower()
-    row = next((r for r in await _supplier_result_rows(page) if r["profile_url"] == wanted), None)
+    wanted = _profile_key(supplier["profile_url"])
+    row = next((r for r in await _supplier_result_rows(page) if _profile_key(r["profile_url"]) == wanted), None)
     if row is None: return None
     return page.locator("a[href]").nth(row["profile_link_index"])
 
@@ -561,9 +576,9 @@ async def run_campaign(campaign_id: str):
             if not discovered_rows:
                 db.log(campaign_id, "No visible supplier-name profile links were identified on Supplier List; no Contact Now buttons were used", "DISCOVERY", "WARNING")
             existing_suppliers = db.suppliers(campaign_id)
-            existing_by_profile = {s["profile_url"].rstrip("/").lower(): s for s in existing_suppliers}
+            existing_by_profile = {_profile_key(s["profile_url"]): s for s in existing_suppliers}
             for row in discovered_rows[:max(c["target_count"] * 4, c["target_count"])]:
-                profile_key = row["profile_url"].rstrip("/").lower()
+                profile_key = _profile_key(row["profile_url"])
                 if profile_key in existing_by_profile: continue
                 with db.connect() as conn:
                     cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
