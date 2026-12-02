@@ -170,6 +170,13 @@ def _is_exact_website_control(text: str, aria: str = "", title: str = "") -> boo
     return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "website" for value in (text, aria, title))
 
 
+def _search_mode_from_hint(hint: str) -> str:
+    hint = (hint or "").casefold()
+    if "supplier" in hint: return "suppliers"
+    if "product" in hint: return "products"
+    return ""
+
+
 async def _official_website_link(page):
     """Find the exact Website control in the Showroom row—not the adjacent MIC showroom URL."""
     await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
@@ -348,12 +355,31 @@ async def run_campaign(campaign_id: str):
                 db.log(campaign_id, f"Made-in-China navigation failed: {e}", "SEARCH", "ERROR")
                 db.set_campaign_state(campaign_id, "FAILED", str(e)); await browser.close(); return
 
-            # Match the requested visible sequence: choose Suppliers, search, then Supplier List.
-            if not await _click_exact_visible_text(page, "Suppliers"):
-                raise RuntimeError("Could not select the Suppliers search mode on Made-in-China; stopping rather than searching Products")
-            search = page.locator("input[placeholder*='keyword' i],textarea[placeholder*='keyword' i],input[aria-label*='supplier' i]").first
-            if not await search.count() or not await search.is_visible():
-                raise RuntimeError("Supplier keyword search field was not found")
+            # Support both MIC landing states shown in the user's screenshots:
+            # a Products search header, or a dedicated Suppliers search screen.
+            search_fields = page.locator("input[placeholder*='keyword' i],textarea[placeholder*='keyword' i],input[aria-label*='search' i]")
+            search = None
+            search_mode = ""
+            for i in range(min(await search_fields.count(), 30)):
+                candidate = search_fields.nth(i)
+                try:
+                    if not await candidate.is_visible(): continue
+                    hint = " ".join((await candidate.get_attribute("placeholder") or "", await candidate.get_attribute("aria-label") or "", await candidate.get_attribute("name") or ""))
+                    mode = _search_mode_from_hint(hint)
+                    if mode:
+                        search, search_mode = candidate, mode
+                        break
+                except Exception: continue
+            if search is None:
+                raise RuntimeError("Could not determine whether Made-in-China opened Products search or Suppliers search; stopping safely")
+            if search_mode == "suppliers":
+                # The Suppliers tab is the intended mode for this landing variant.
+                if not await _click_exact_visible_text(page, "Suppliers"):
+                    db.log(campaign_id, "Supplier-specific search field is active; no separate Suppliers tab control was available", "SEARCH", "WARNING")
+                # A tab click can replace the search field, so reacquire it after selection.
+                refreshed = page.locator("input[placeholder*='supplier' i],textarea[placeholder*='supplier' i],input[placeholder*='keyword' i]").first
+                if await refreshed.count() and await refreshed.is_visible(): search = refreshed
+            db.log(campaign_id, f"Detected Made-in-China {search_mode} landing search; searching for {search_term}", "SEARCH")
             await search.fill(search_term)
             if not await _click_exact_visible_text(page, "Search"):
                 await search.press("Enter")
@@ -361,10 +387,11 @@ async def run_campaign(campaign_id: str):
             except PlaywrightTimeout: pass
             try: await page.wait_for_load_state("networkidle", timeout=7000)
             except PlaywrightTimeout: pass
-            # Results pages expose Supplier List alongside product/audited-factory tabs.
-            if await _click_exact_visible_text(page, "Supplier List"):
-                try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
-                except PlaywrightTimeout: pass
+            # Product-search results contain Supplier List; the dedicated supplier search can already show it.
+            if not await _click_exact_visible_text(page, "Supplier List"):
+                raise RuntimeError("Search completed, but the Supplier List tab was not found; no product advertisements were processed")
+            try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
+            except PlaywrightTimeout: pass
             results_url = page.url
             await page.screenshot(path=f"data/{campaign_id}-supplier-results.png", full_page=False)
             discovered_rows = await _supplier_result_rows(page)

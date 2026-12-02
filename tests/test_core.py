@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _is_exact_website_control, _is_mic, _message, _profile_url, _public_email, _safe_public_url, submit_one
+from app.engine import _is_exact_website_control, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -35,6 +35,11 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(_safe_public_url("http://localhost/"))
         self.assertFalse(_safe_public_url("file:///etc/passwd"))
         self.assertTrue(_safe_public_url("https://vendor.example/contact"))
+
+    def test_homepage_search_mode_detection(self):
+        self.assertEqual(_search_mode_from_hint("Enter a keyword to search products"), "products")
+        self.assertEqual(_search_mode_from_hint("Enter a keyword to search suppliers"), "suppliers")
+        self.assertEqual(_search_mode_from_hint("Search the catalog"), "")
 
     def test_exact_website_control_is_not_the_adjacent_showroom_url(self):
         self.assertTrue(_is_exact_website_control(" Website "))
