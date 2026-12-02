@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _extract_contact_details, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, submit_one
+from app.engine import _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -52,6 +52,18 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(_is_exact_website_control("", aria="Website"))
         self.assertFalse(_is_exact_website_control("https://bothfine.en.made-in-china.com"))
         self.assertFalse(_is_exact_website_control("Mobile Site"))
+
+    def test_contact_us_tab_label_is_exact_and_not_contact_now(self):
+        self.assertTrue(_is_exact_contact_us_control(" Contact Us "))
+        self.assertTrue(_is_exact_contact_us_control("", aria="Contact Us"))
+        self.assertFalse(_is_exact_contact_us_control("Contact Now"))
+        self.assertFalse(_is_exact_contact_us_control("Contact Us Today"))
+
+    def test_discovery_uses_supplier_name_not_contact_now_as_profile_label(self):
+        self.assertEqual(_supplier_name_from_link_text("Qingdao Bothfine Co., Ltd."), "Qingdao Bothfine Co., Ltd.")
+        self.assertEqual(_supplier_name_from_link_text("", aria="Qingdao Bothfine Co., Ltd."), "Qingdao Bothfine Co., Ltd.")
+        self.assertEqual(_supplier_name_from_link_text("Contact Now"), "")
+        self.assertEqual(_supplier_name_from_link_text("https://vendor.en.made-in-china.com"), "")
 
     def test_email_only_from_public_page_text(self):
         self.assertEqual(_public_email("Sales contact: info@vendor.example"), "info@vendor.example")

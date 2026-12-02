@@ -123,54 +123,56 @@ async def _click_exact_visible_text(page, text: str) -> bool:
     return False
 
 
+def _supplier_name_from_link_text(text: str, aria: str = "") -> str:
+    name = re.sub(r"\s+", " ", (text or aria or "").strip())
+    lowered = name.casefold()
+    if len(name) < 3 or len(name) > 180 or lowered.startswith(("http://", "https://")):
+        return ""
+    if any(action in lowered for action in ("contact now", "contact us", "contact supplier", "send inquiry", "view profile")):
+        return ""
+    return name
+
+
 async def _supplier_result_rows(page) -> list[dict]:
-    """Pair each visible Contact Now control with its nearest supplier storefront card."""
-    controls = page.locator("a,button,[role=button]")
+    """Find supplier-name links on Supplier List; Contact Now controls are deliberately ignored."""
+    anchors = page.locator("a[href]")
     rows, seen = [], set()
-    for i in range(min(await controls.count(), 1200)):
-        control = controls.nth(i)
+    for i in range(min(await anchors.count(), 1500)):
+        anchor = anchors.nth(i)
         try:
-            if not await control.is_visible(): continue
-            label = re.sub(r"\s+", " ", (await control.inner_text(timeout=250)).strip()).lower()
-            aria = (await control.get_attribute("aria-label") or "").lower()
-            if "contact now" not in label and "contact now" not in aria: continue
-            ancestor = control
-            best = None
-            for _ in range(9):
+            if not await anchor.is_visible(): continue
+            href = urljoin(page.url, await anchor.get_attribute("href") or "")
+            if not _profile_url(href): continue
+            visible_name = (await anchor.inner_text(timeout=250)).strip()
+            aria_name = await anchor.get_attribute("aria-label") or ""
+            name = _supplier_name_from_link_text(visible_name, aria_name)
+            if not name: continue
+            ancestor = anchor
+            sponsored = False
+            for _ in range(5):
                 ancestor = ancestor.locator("xpath=..")
                 card_text = re.sub(r"\s+", " ", (await ancestor.inner_text(timeout=250)).strip()).lower()
                 card_meta = " ".join((await ancestor.get_attribute("class") or "", await ancestor.get_attribute("aria-label") or "")).lower()
                 if re.search(r"\b(sponsored|advertisement|promoted)\b", card_text + " " + card_meta):
+                    sponsored = True
                     break
-                anchors = ancestor.locator("a[href]")
-                for j in range(min(await anchors.count(), 80)):
-                    anchor = anchors.nth(j)
-                    href = urljoin(page.url, await anchor.get_attribute("href") or "")
-                    if not _profile_url(href): continue
-                    name = re.sub(r"\s+", " ", (await anchor.inner_text(timeout=250)).strip())
-                    if len(name) < 3:
-                        name = (await anchor.get_attribute("title") or await anchor.get_attribute("aria-label") or "").strip()
-                    if len(name) < 3 or len(name) > 180 or any(action in name.lower() for action in ("contact now", "contact us", "contact supplier", "send inquiry")): continue
-                    raw_contact_target = await control.get_attribute("href") or ""
-                    contact_target = urljoin(page.url, raw_contact_target) if raw_contact_target else ""
-                    if not _safe_public_url(contact_target) or contact_target.split("#", 1)[0] == page.url.split("#", 1)[0]: contact_target = ""
-                    best = {"name": name, "profile_url": href.split("#")[0], "contact_now_target_url": contact_target, "control_index": i}
-                    break
-                if best: break
-            if best:
-                key = best["profile_url"].rstrip("/").lower()
-                if key not in seen:
-                    seen.add(key); rows.append(best)
-        except Exception: continue
+            if sponsored: continue
+            profile_url = href.split("#", 1)[0].rstrip("/")
+            key = profile_url.lower()
+            if key not in seen:
+                seen.add(key)
+                rows.append({"name": name, "profile_url": profile_url, "profile_link_index": i})
+        except Exception:
+            continue
     return rows
 
 
-async def _find_supplier_contact_control(page, supplier: dict):
-    rows = await _supplier_result_rows(page)
-    row = next((r for r in rows if r["profile_url"].rstrip("/").lower() == supplier["profile_url"].rstrip("/").lower()), None)
+async def _find_supplier_profile_link(page, supplier: dict):
+    """Re-identify the supplier's name/profile link. Never substitute Contact Now."""
+    wanted = supplier["profile_url"].rstrip("/").lower()
+    row = next((r for r in await _supplier_result_rows(page) if r["profile_url"] == wanted), None)
     if row is None: return None
-    controls = page.locator("a,button,[role=button]")
-    return controls.nth(row["control_index"])
+    return page.locator("a[href]").nth(row["profile_link_index"])
 
 
 async def _click_and_resolve_page(page, context, locator):
@@ -201,6 +203,58 @@ async def _click_and_resolve_page(page, context, locator):
 
 def _is_exact_website_control(text: str, aria: str = "", title: str = "") -> bool:
     return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "website" for value in (text, aria, title))
+
+
+def _is_exact_contact_us_control(text: str, aria: str = "", title: str = "") -> bool:
+    return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "contact us" for value in (text, aria, title))
+
+
+async def _supplier_contact_us_tab(page):
+    """Find the supplier profile's exact Contact Us tab, preferring profile navigation."""
+    controls = page.locator("a,button,[role=tab],[role=button]")
+    matches = []
+    for i in range(min(await controls.count(), 800)):
+        control = controls.nth(i)
+        try:
+            if not await control.is_visible() or not await control.is_enabled(): continue
+            text = (await control.inner_text(timeout=250)).strip()
+            aria = (await control.get_attribute("aria-label") or "").strip()
+            title = (await control.get_attribute("title") or "").strip()
+            if not _is_exact_contact_us_control(text, aria, title): continue
+            href_attr = await control.get_attribute("href") or ""
+            href = urljoin(page.url, href_attr) if href_attr and not href_attr.lower().startswith("javascript:") else ""
+            if href and (not _is_mic(href) or not _safe_public_url(href)): continue
+            score = 1
+            role = (await control.get_attribute("role") or "").casefold()
+            classes = (await control.get_attribute("class") or "").casefold()
+            if role == "tab": score += 10
+            if any(word in classes for word in ("tab", "nav", "menu")): score += 4
+            if href and _host(href) == _host(page.url): score += 3
+            if href and re.search(r"contact|company|supplier", (urlparse(href).path + " " + urlparse(href).query + " " + urlparse(href).fragment), re.I): score += 3
+            parent = control
+            in_profile_nav = False
+            in_footer = False
+            for _ in range(5):
+                parent = parent.locator("xpath=..")
+                try:
+                    tag = (await parent.evaluate("element => element.tagName.toLowerCase()")).casefold()
+                    meta = " ".join((await parent.get_attribute("class") or "", await parent.get_attribute("role") or "")).casefold()
+                except Exception:
+                    continue
+                if tag == "footer" or "footer" in meta:
+                    in_footer = True
+                    break
+                if tag == "nav" or "navigation" in meta or "tab" in meta or "menu" in meta:
+                    in_profile_nav = True
+            if in_footer: continue
+            if in_profile_nav: score += 5
+            matches.append((score, control, href))
+        except Exception:
+            continue
+    if not matches: return None, ""
+    score, control, href = max(matches, key=lambda item: item[0])
+    if score < 4: return None, ""
+    return control, href
 
 
 def _search_mode_from_hint(hint: str) -> str:
@@ -463,51 +517,62 @@ async def run_campaign(campaign_id: str):
             results_url = page.url
             await page.screenshot(path=f"data/{campaign_id}-supplier-results.png", full_page=False)
             discovered_rows = await _supplier_result_rows(page)
-            db.log(campaign_id, f"Supplier List result page inspected: {len(discovered_rows)} visible Contact Now supplier cards paired with supplier storefront links", "DISCOVERY")
+            db.log(campaign_id, f"Supplier List inspected: {len(discovered_rows)} visible supplier-name profile links found; Contact Now controls were ignored", "DISCOVERY")
             if not discovered_rows:
-                db.log(campaign_id, "No supplier result card with a visible Contact Now control and a Made-in-China supplier storefront link was detected. No unrelated links were opened.", "DISCOVERY", "WARNING")
+                db.log(campaign_id, "No visible supplier-name profile links were identified on Supplier List; no Contact Now buttons were used", "DISCOVERY", "WARNING")
             existing_suppliers = db.suppliers(campaign_id)
-            known_names = {re.sub(r"\W+", " ", s["name"].lower()).strip() for s in existing_suppliers}
             existing_by_profile = {s["profile_url"].rstrip("/").lower(): s for s in existing_suppliers}
             for row in discovered_rows[:max(c["target_count"] * 4, c["target_count"])]:
-                normalized_name = re.sub(r"\W+", " ", row["name"].lower()).strip()
-                if normalized_name in known_names:
-                    existing = existing_by_profile.get(row["profile_url"].rstrip("/").lower())
-                    target = row.get("contact_now_target_url", "")
-                    if existing and target and not existing.get("contact_now_target_url"):
-                        db.update_supplier(existing["id"], contact_now_target_url=target)
-                    continue
-                known_names.add(normalized_name)
+                profile_key = row["profile_url"].rstrip("/").lower()
+                if profile_key in existing_by_profile: continue
                 with db.connect() as conn:
-                    cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,contact_now_target_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
-                        (campaign_id, row["name"], row["profile_url"], row.get("contact_now_target_url", ""), "DISCOVERED", "Supplier List Contact Now result discovered", db.now(), db.now()))
+                    cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                        (campaign_id, row["name"], row["profile_url"], "DISCOVERED", "Supplier name/profile link discovered", db.now(), db.now()))
                     inserted = cur.rowcount
-                if inserted: db.log(campaign_id, f"Discovered supplier result: {row['name']}", "DISCOVERY")
+                if inserted:
+                    db.log(campaign_id, f"Discovered supplier profile link: {row['name']}", "DISCOVERY")
             existing = db.suppliers(campaign_id)
-            to_process = [s for s in existing if s["status"] in ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "FAILED") and s.get("attempts", 0) < 2]
+            retryable_statuses = ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FAILED")
+            to_process = [s for s in existing if s["status"] in retryable_statuses and s.get("attempts", 0) < 2]
+            pending_supplier_ids = {s["id"] for s in to_process}
             listing_page = page
             for supplier in to_process:
                 c = db.campaign(campaign_id)
                 while c and c["state"] == "PAUSED":
                     await asyncio.sleep(1); c = db.campaign(campaign_id)
                 if not c or c["state"] == "STOPPED": break
-                finished = [s for s in db.suppliers(campaign_id) if s["status"] not in ("DISCOVERED", "PROFILE_OPENED")]
+                finished = [s for s in db.suppliers(campaign_id) if s["status"] not in ("DISCOVERED", "PROFILE_OPENED") and s["id"] not in pending_supplier_ids]
                 if len(finished) >= c["target_count"]: break
                 sid = supplier["id"]
                 try:
                     if listing_page.url != results_url:
                         await _safe_goto(listing_page, results_url)
-                    control = await _find_supplier_contact_control(listing_page, supplier)
-                    if control is None:
-                        raise RuntimeError("Supplier Contact Now button could not be re-identified in the current Supplier List")
-                    db.update_supplier(sid, status="PROFILE_OPENED", stage="Clicking Contact Now on Supplier List", error="", attempts=supplier.get("attempts", 0) + 1)
-                    db.log(campaign_id, f"Clicking Contact Now in Supplier List for {supplier['name']}", "CONTACT_NOW", supplier_id=sid)
-                    contact_page = await _click_and_resolve_page(listing_page, context, control)
-                    if contact_page.url == results_url:
-                        raise RuntimeError("Contact Now click did not navigate to a supplier contact page")
+                    profile_link = await _find_supplier_profile_link(listing_page, supplier)
+                    if profile_link is None:
+                        raise RuntimeError("Supplier name/profile link could not be re-identified on Supplier List; no Contact Now control will be used")
+                    reset_route = supplier["status"] in ("WEBSITE_NOT_FOUND", "FORM_NOT_FOUND")
+                    changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
+                    if reset_route:
+                        changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", country="")
+                    db.update_supplier(sid, **changes)
+                    db.log(campaign_id, f"Clicking supplier name/profile link for {supplier['name']}", "SUPPLIER_PROFILE", supplier_id=sid)
+                    profile_page = await _click_and_resolve_page(listing_page, context, profile_link)
+                    if profile_page.url == results_url or not _is_mic(profile_page.url):
+                        raise RuntimeError(f"Supplier name link did not open a Made-in-China supplier profile; destination: {profile_page.url}")
+                    if await _challenge(profile_page):
+                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
+                        db.log(campaign_id, "Human verification required on supplier profile", "SUPPLIER_PROFILE", "WARNING", sid); continue
+                    await profile_page.screenshot(path=f"data/{campaign_id}-supplier-{sid}-mic-profile.png", full_page=False)
+                    contact_tab, contact_tab_href = await _supplier_contact_us_tab(profile_page)
+                    if contact_tab is None:
+                        raise RuntimeError("Exact Contact Us tab was not found in the supplier profile navigation; Contact Now was not used")
+                    db.log(campaign_id, f"Clicking Contact Us tab on {supplier['name']} supplier profile (href: {contact_tab_href or '(tab control)'})", "MIC_CONTACT_US", supplier_id=sid)
+                    contact_page = await _click_and_resolve_page(profile_page, context, contact_tab)
+                    if not _is_mic(contact_page.url):
+                        raise RuntimeError(f"Supplier profile Contact Us tab left the Made-in-China supplier pages unexpectedly: {contact_page.url}")
                     if await _challenge(contact_page):
                         db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
-                        db.log(campaign_id, "Human verification required after Contact Now", "CONTACT_NOW", "WARNING", sid); continue
+                        db.log(campaign_id, "Human verification required on supplier Contact Us page", "MIC_CONTACT_US", "WARNING", sid); continue
                     contact_url = contact_page.url
                     await contact_page.screenshot(path=f"data/{campaign_id}-supplier-{sid}-mic-contact.png", full_page=False)
                     profile_text = ""
@@ -520,12 +585,12 @@ async def run_campaign(campaign_id: str):
                     if public_email: contact_details["email"] = public_email
                     if supplier_country: contact_details["country"] = supplier_country
                     db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email,
-                                       country=supplier_country, contact_details=contact_details, stage="Contact Now page opened")
-                    db.log(campaign_id, f"Made-in-China Contact Now page opened; captured {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
+                                       country=supplier_country, contact_details=contact_details, stage="Supplier Contact Us tab opened")
+                    db.log(campaign_id, f"Supplier profile Contact Us page opened; captured {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
                     website_control, website_href = await _official_website_link(contact_page)
                     if website_control is None:
                         db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, stage="External Website link not found")
-                        db.log(campaign_id, "No visible, labeled external Website link was found on the Made-in-China contact details page", "WEBSITE", "WARNING", sid)
+                        db.log(campaign_id, "Exact Website link was not found in the Showroom row on the supplier profile's Contact Us page", "WEBSITE", "WARNING", sid)
                         continue
                     website_page = await _open_external_supplier_website(contact_page, context, website_control, website_href)
                     website = website_page.url
@@ -578,6 +643,7 @@ async def run_campaign(campaign_id: str):
                         db.update_supplier(sid, status="FAILED", error=str(e)[:600], stage="Processing failed")
                     db.log(campaign_id, f"Supplier processing error: {e}", "ERROR", "ERROR", sid)
                 finally:
+                    pending_supplier_ids.discard(sid)
                     # Keep the Supplier List visible for the next supplier, closing only auxiliary pages.
                     for extra_page in list(context.pages):
                         if extra_page is not listing_page:
