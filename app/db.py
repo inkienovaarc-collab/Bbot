@@ -87,6 +87,13 @@ def campaign(campaign_id: str):
         return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
 
 
+def delete_campaign(campaign_id: str) -> bool:
+    """Delete a non-running campaign and its related rows; running work must stop first."""
+    with connect() as c:
+        cur = c.execute("DELETE FROM campaigns WHERE id=? AND state!='RUNNING'", (campaign_id,))
+        return cur.rowcount == 1
+
+
 def suppliers(campaign_id: str):
     with connect() as c:
         return [rowdict(r) for r in c.execute("SELECT * FROM suppliers WHERE campaign_id=? ORDER BY id", (campaign_id,))]

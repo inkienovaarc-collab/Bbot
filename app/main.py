@@ -82,6 +82,20 @@ def list_campaigns():
         return result
 
 
+@app.delete("/api/campaigns/{cid}")
+def delete_campaign(cid: str):
+    if not db.campaign(cid):
+        raise HTTPException(404, "Campaign not found")
+    active = TASKS.get(cid)
+    if active and not active.done():
+        raise HTTPException(409, "Stop the campaign and wait for its browser worker to finish before deleting it")
+    if not db.delete_campaign(cid):
+        # The conditional database delete prevents a worker from writing into a deleted campaign.
+        raise HTTPException(409, "Stop the running campaign before deleting it")
+    TASKS.pop(cid, None)
+    return {"deleted": True, "id": cid}
+
+
 @app.get("/api/campaigns/{cid}")
 def get_campaign(cid: str):
     c=db.campaign(cid)

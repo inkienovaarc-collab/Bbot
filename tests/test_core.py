@@ -87,6 +87,23 @@ class CoreTests(unittest.TestCase):
             row = c.execute("SELECT * FROM events WHERE campaign_id='c1'").fetchone()
         self.assertEqual(row["message"], "Saved event")
 
+    def test_delete_campaign_cascades_supplier_and_event_data(self):
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,created_at,updated_at) VALUES(?,?,?,?,?)",
+                      ("c1", "Vendor", "https://vendor.example", db.now(), db.now()))
+        db.log("c1", "Saved event", "TEST")
+        self.assertTrue(db.delete_campaign("c1"))
+        self.assertIsNone(db.campaign("c1"))
+        with db.connect() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM suppliers WHERE campaign_id='c1'").fetchone()[0], 0)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM events WHERE campaign_id='c1'").fetchone()[0], 0)
+
+    def test_running_campaign_cannot_be_deleted(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET state='RUNNING' WHERE id='c1'")
+        self.assertFalse(db.delete_campaign("c1"))
+        self.assertIsNotNone(db.campaign("c1"))
+
 
 if __name__ == "__main__":
     unittest.main()
