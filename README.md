@@ -34,7 +34,7 @@ With **Show live browser window** enabled, the browser worker supports both scre
 1. Create a campaign with search phrase, target count, product details, contact identity, reply email, and message.
 2. Optionally enable campaign-level external submission authorization (off by default).
 3. Start discovery. Pause, resume, and stop are persistent campaign controls. Use **Delete** on a campaign card or in its detail view to permanently remove that campaign, its supplier records, and event log. Deletion requires its browser worker to be stopped and fully finished first. Campaigns, suppliers, and event logs are stored in SQLite at `data/bbot.sqlite3` (override with `BBOT_DB_PATH`). Interrupted `RUNNING` campaigns are recovered as `PAUSED` at service startup; intermediate supplier records can be retried once.
-4. Review supplier records and detected form mappings. The discovery worker never submits forms.
+4. Review supplier records and detected form mappings. Use **Copy review** and **Copy log** in the detail view to copy plain-text exports to the clipboard. The discovery worker never submits forms.
 5. For an authorized campaign, explicitly click **Submit inquiry** for an individual supplier. A record becomes `SUBMITTED` only if a new success indicator appears after the click; otherwise it remains `SUBMISSION_UNCONFIRMED`.
 6. Export the campaign supplier report as CSV.
 
