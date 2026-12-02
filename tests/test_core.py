@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _extract_contact_details, _is_exact_website_control, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, submit_one
+from app.engine import _extract_contact_details, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -28,6 +28,12 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(_profile_url("https://chinahistar.en.made-in-china.com/contact-info.html"))
         self.assertFalse(_profile_url("https://www.made-in-china.com/product-abc.html"))
         self.assertFalse(_is_mic("https://made-in-china.com.attacker.example/company-abc"))
+
+    def test_external_supplier_website_must_leave_made_in_china(self):
+        self.assertFalse(_is_external_supplier_website("https://vendor.en.made-in-china.com/", "https://vendor.en.made-in-china.com/contact-info.html"))
+        self.assertFalse(_is_external_supplier_website("https://made-in-china.com/redirect", "https://vendor.en.made-in-china.com/contact-info.html"))
+        self.assertTrue(_is_external_supplier_website("https://vendor.example/", "https://vendor.en.made-in-china.com/contact-info.html"))
+        self.assertFalse(_is_external_supplier_website("javascript:alert(1)", "https://vendor.en.made-in-china.com/contact-info.html"))
 
     def test_navigation_rejects_private_hosts_and_non_web_protocols(self):
         self.assertFalse(_safe_public_url("http://127.0.0.1/admin"))

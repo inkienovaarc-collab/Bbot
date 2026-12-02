@@ -252,6 +252,41 @@ async def _official_website_link(page):
     return None, ""
 
 
+def _is_external_supplier_website(url: str, mic_contact_url: str) -> bool:
+    return _safe_public_url(url) and not _is_mic(url) and _host(url) != _host(mic_contact_url)
+
+
+async def _open_external_supplier_website(page, context, control, website_href: str):
+    """Click the exact Showroom-row Website control, then resolve its final external destination."""
+    source_url = page.url
+    destination = await _click_and_resolve_page(page, context, control)
+    if destination is page and destination.url == source_url:
+        try:
+            await destination.wait_for_url(lambda current: current != source_url, wait_until="domcontentloaded", timeout=12000)
+        except PlaywrightTimeout:
+            pass
+    if _is_external_supplier_website(destination.url, source_url):
+        return destination
+
+    # Some MIC Website controls use a same-tab redirect endpoint or a click handler that
+    # does not expose the final URL to Playwright's popup watcher. Follow the href from
+    # that exact labeled control in a fresh tab; never substitute the adjacent Showroom URL.
+    href = urljoin(source_url, website_href or "")
+    if website_href and _safe_public_url(href) and href.split("#", 1)[0] != source_url.split("#", 1)[0]:
+        fallback = await context.new_page()
+        try:
+            await _safe_goto(fallback, href)
+            if _is_external_supplier_website(fallback.url, source_url):
+                return fallback
+        except Exception:
+            pass
+        try:
+            await fallback.close()
+        except Exception:
+            pass
+    return destination
+
+
 async def _business_contact_link(page, expected_host: str):
     links = page.locator("a[href]")
     matches = []
@@ -487,16 +522,16 @@ async def run_campaign(campaign_id: str):
                     db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email,
                                        country=supplier_country, contact_details=contact_details, stage="Contact Now page opened")
                     db.log(campaign_id, f"Made-in-China Contact Now page opened; captured {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
-                    website_control, _website_href = await _official_website_link(contact_page)
+                    website_control, website_href = await _official_website_link(contact_page)
                     if website_control is None:
                         db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, stage="External Website link not found")
                         db.log(campaign_id, "No visible, labeled external Website link was found on the Made-in-China contact details page", "WEBSITE", "WARNING", sid)
                         continue
-                    website_page = await _click_and_resolve_page(contact_page, context, website_control)
+                    website_page = await _open_external_supplier_website(contact_page, context, website_control, website_href)
                     website = website_page.url
-                    if _is_mic(website) or _host(website) == _host(contact_url):
-                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, website_url="", stage="Website link remained on Made-in-China")
-                        db.log(campaign_id, "Website link stayed on a Made-in-China-hosted storefront; it is not counted as the supplier's external official website", "WEBSITE", "WARNING", sid)
+                    if not _is_external_supplier_website(website, contact_url):
+                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, website_url="", stage="Website link did not resolve externally")
+                        db.log(campaign_id, f"Clicked the exact Showroom-row Website control, but it did not resolve to an external supplier domain. Final URL: {website}; control href: {website_href or '(none)'}", "WEBSITE", "WARNING", sid)
                         continue
                     if not _safe_public_url(website): raise RuntimeError("Website link did not resolve to a safe public HTTP(S) website")
                     if await _challenge(website_page):
