@@ -26,6 +26,7 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(_profile_url("https://www.made-in-china.com/company-abc.html"))
         self.assertTrue(_profile_url("https://chinahistar.en.made-in-china.com/"))
         self.assertTrue(_profile_url("https://chinahistar.en.made-in-china.com/contact-info.html"))
+        self.assertFalse(_profile_url("https://trading.made-in-china.com/"))
         self.assertFalse(_profile_url("https://www.made-in-china.com/product-abc.html"))
         self.assertFalse(_is_mic("https://made-in-china.com.attacker.example/company-abc"))
 

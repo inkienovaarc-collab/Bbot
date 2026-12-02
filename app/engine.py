@@ -48,7 +48,8 @@ def _profile_url(url: str) -> bool:
     if not _is_mic(url): return False
     # MIC supplier storefronts commonly live at a supplier-specific subdomain root,
     # e.g. supplier.en.made-in-china.com/, rather than a /company/ path.
-    is_supplier_subdomain = host not in ("made-in-china.com", "www.made-in-china.com") and ".made-in-china.com" in host
+    first_label = host.split(".", 1)[0]
+    is_supplier_subdomain = host not in ("made-in-china.com", "www.made-in-china.com") and first_label not in {"trading", "m", "mobile", "login", "member"} and ".made-in-china.com" in host
     return (is_supplier_subdomain and path in ("", "/", "/index.html", "/contact-info.html")) or any(
         word in path for word in ("company/", "company-", "company_", "company_profile", "supplier/", "supplier-", "supplier_", "showroom/", "catalog/")
     )
@@ -201,6 +202,27 @@ async def _click_and_resolve_page(page, context, locator):
     return destination
 
 
+async def _open_supplier_profile(page, context, profile_link, supplier: dict, results_url: str):
+    """Click the supplier-name link; if its script route misfires, follow that same saved profile href."""
+    clicked_page = await _click_and_resolve_page(page, context, profile_link)
+    if clicked_page.url != results_url and _is_mic(clicked_page.url) and _profile_url(clicked_page.url):
+        return clicked_page
+    profile_href = supplier.get("profile_url", "")
+    if _profile_url(profile_href) and _safe_public_url(profile_href):
+        fallback = await context.new_page()
+        try:
+            await _safe_goto(fallback, profile_href)
+            if fallback.url != results_url and _is_mic(fallback.url) and _profile_url(fallback.url):
+                return fallback
+        except Exception:
+            pass
+        try:
+            await fallback.close()
+        except Exception:
+            pass
+    return clicked_page
+
+
 def _is_exact_website_control(text: str, aria: str = "", title: str = "") -> bool:
     return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "website" for value in (text, aria, title))
 
@@ -210,50 +232,60 @@ def _is_exact_contact_us_control(text: str, aria: str = "", title: str = "") -> 
 
 
 async def _supplier_contact_us_tab(page):
-    """Find the supplier profile's exact Contact Us tab, preferring profile navigation."""
-    controls = page.locator("a,button,[role=tab],[role=button]")
+    """Find the exact visible Contact Us item, including JS-driven tabs without link semantics."""
+    labels = page.get_by_text(re.compile(r"^\s*Contact\s+Us\s*$", re.I))
     matches = []
-    for i in range(min(await controls.count(), 800)):
-        control = controls.nth(i)
+    for i in range(min(await labels.count(), 100)):
+        label = labels.nth(i)
         try:
-            if not await control.is_visible() or not await control.is_enabled(): continue
-            text = (await control.inner_text(timeout=250)).strip()
-            aria = (await control.get_attribute("aria-label") or "").strip()
-            title = (await control.get_attribute("title") or "").strip()
-            if not _is_exact_contact_us_control(text, aria, title): continue
-            href_attr = await control.get_attribute("href") or ""
-            href = urljoin(page.url, href_attr) if href_attr and not href_attr.lower().startswith("javascript:") else ""
-            if href and (not _is_mic(href) or not _safe_public_url(href)): continue
-            score = 1
-            role = (await control.get_attribute("role") or "").casefold()
-            classes = (await control.get_attribute("class") or "").casefold()
-            if role == "tab": score += 10
-            if any(word in classes for word in ("tab", "nav", "menu")): score += 4
-            if href and _host(href) == _host(page.url): score += 3
-            if href and re.search(r"contact|company|supplier", (urlparse(href).path + " " + urlparse(href).query + " " + urlparse(href).fragment), re.I): score += 3
-            parent = control
-            in_profile_nav = False
-            in_footer = False
-            for _ in range(5):
-                parent = parent.locator("xpath=..")
-                try:
-                    tag = (await parent.evaluate("element => element.tagName.toLowerCase()")).casefold()
-                    meta = " ".join((await parent.get_attribute("class") or "", await parent.get_attribute("role") or "")).casefold()
-                except Exception:
-                    continue
+            if not await label.is_visible(): continue
+            node = label
+            controls = []
+            nav_found = False
+            footer_found = False
+            invalid_target = False
+            for _depth in range(6):
+                text = (await node.inner_text(timeout=250)).strip()
+                aria = (await node.get_attribute("aria-label") or "").strip()
+                title = (await node.get_attribute("title") or "").strip()
+                tag = (await node.evaluate("element => element.tagName.toLowerCase()")).casefold()
+                role = (await node.get_attribute("role") or "").casefold()
+                classes = (await node.get_attribute("class") or "").casefold()
+                meta = f"{classes} {role}"
                 if tag == "footer" or "footer" in meta:
-                    in_footer = True
+                    footer_found = True
                     break
                 if tag == "nav" or "navigation" in meta or "tab" in meta or "menu" in meta:
-                    in_profile_nav = True
-            if in_footer: continue
-            if in_profile_nav: score += 5
-            matches.append((score, control, href))
+                    nav_found = True
+                if _is_exact_contact_us_control(text, aria, title):
+                    href_attr = await node.get_attribute("href") or ""
+                    href = urljoin(page.url, href_attr) if href_attr and not href_attr.lower().startswith("javascript:") else ""
+                    if href and (not _is_mic(href) or not _safe_public_url(href)):
+                        invalid_target = True
+                        break
+                    onclick = await node.get_attribute("onclick") or ""
+                    interactive = tag in ("a", "button") or role in ("tab", "button") or bool(href or onclick)
+                    if interactive:
+                        score = 1
+                        if role == "tab": score += 10
+                        if any(word in classes for word in ("tab", "nav", "menu")): score += 4
+                        if href and _host(href) == _host(page.url): score += 2
+                        if href and re.search(r"contact|company|supplier", (urlparse(href).path + " " + urlparse(href).query + " " + urlparse(href).fragment), re.I): score += 3
+                        controls.append((score, node, href))
+                parent = node.locator("xpath=..")
+                if await parent.count() == 0: break
+                node = parent
+            if footer_found or invalid_target: continue
+            if controls:
+                best = max(controls, key=lambda item: item[0])
+                matches.append((best[0] + (5 if nav_found else 0), best[1], best[2]))
+            elif nav_found:
+                # A text-only tab may use a delegated click handler on its navigation container.
+                matches.append((5, label, ""))
         except Exception:
             continue
     if not matches: return None, ""
-    score, control, href = max(matches, key=lambda item: item[0])
-    if score < 4: return None, ""
+    _score, control, href = max(matches, key=lambda item: item[0])
     return control, href
 
 
@@ -458,6 +490,14 @@ async def _challenge(page) -> bool:
     return any(token in text for token in ("verify you are human", "security verification", "enter the code", "captcha", "one-time password", "otp verification", "sign in to continue", "log in to continue", "session expired"))
 
 
+async def _save_screenshot(page, path: str, campaign_id: str, stage: str, supplier_id: int | None = None):
+    """Screenshots are diagnostics; failure to capture one must not abort supplier navigation."""
+    try:
+        await page.screenshot(path=path, full_page=False, timeout=10000)
+    except Exception as e:
+        db.log(campaign_id, f"Diagnostic screenshot failed; continuing workflow: {e}", stage, "WARNING", supplier_id)
+
+
 async def run_campaign(campaign_id: str):
     c = db.campaign(campaign_id)
     if not c: return
@@ -472,7 +512,7 @@ async def run_campaign(campaign_id: str):
             db.log(campaign_id, f"Opening Made-in-China search for: {search_term}", "SEARCH")
             try:
                 await _safe_goto(page, MIC)
-                await page.screenshot(path=f"data/{campaign_id}-search.png", full_page=False)
+                await _save_screenshot(page, f"data/{campaign_id}-search.png", campaign_id, "SEARCH")
             except Exception as e:
                 db.log(campaign_id, f"Made-in-China navigation failed: {e}", "SEARCH", "ERROR")
                 db.set_campaign_state(campaign_id, "FAILED", str(e)); await browser.close(); return
@@ -515,7 +555,7 @@ async def run_campaign(campaign_id: str):
             try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
             except PlaywrightTimeout: pass
             results_url = page.url
-            await page.screenshot(path=f"data/{campaign_id}-supplier-results.png", full_page=False)
+            await _save_screenshot(page, f"data/{campaign_id}-supplier-results.png", campaign_id, "DISCOVERY")
             discovered_rows = await _supplier_result_rows(page)
             db.log(campaign_id, f"Supplier List inspected: {len(discovered_rows)} visible supplier-name profile links found; Contact Now controls were ignored", "DISCOVERY")
             if not discovered_rows:
@@ -533,7 +573,14 @@ async def run_campaign(campaign_id: str):
                     db.log(campaign_id, f"Discovered supplier profile link: {row['name']}", "DISCOVERY")
             existing = db.suppliers(campaign_id)
             retryable_statuses = ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FAILED")
-            to_process = [s for s in existing if s["status"] in retryable_statuses and s.get("attempts", 0) < 2]
+            to_process = []
+            for candidate in existing:
+                if candidate["status"] not in retryable_statuses or candidate.get("attempts", 0) >= 2: continue
+                if not _safe_public_url(candidate["profile_url"]) or not _profile_url(candidate["profile_url"]):
+                    db.update_supplier(candidate["id"], status="SKIPPED", error="Stored result URL is not a valid Made-in-China supplier profile; no Contact Now link was used", stage="Invalid supplier profile URL")
+                    db.log(campaign_id, f"Skipped {candidate['name']}: result URL is not a supplier profile ({candidate['profile_url']})", "DISCOVERY", "WARNING", candidate["id"])
+                    continue
+                to_process.append(candidate)
             pending_supplier_ids = {s["id"] for s in to_process}
             listing_page = page
             for supplier in to_process:
@@ -556,13 +603,13 @@ async def run_campaign(campaign_id: str):
                         changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", country="")
                     db.update_supplier(sid, **changes)
                     db.log(campaign_id, f"Clicking supplier name/profile link for {supplier['name']}", "SUPPLIER_PROFILE", supplier_id=sid)
-                    profile_page = await _click_and_resolve_page(listing_page, context, profile_link)
-                    if profile_page.url == results_url or not _is_mic(profile_page.url):
-                        raise RuntimeError(f"Supplier name link did not open a Made-in-China supplier profile; destination: {profile_page.url}")
+                    profile_page = await _open_supplier_profile(listing_page, context, profile_link, supplier, results_url)
+                    if profile_page.url == results_url or not _is_mic(profile_page.url) or not _profile_url(profile_page.url):
+                        raise RuntimeError(f"Supplier name link and its profile URL did not open a Made-in-China supplier profile; destination: {profile_page.url}")
                     if await _challenge(profile_page):
                         db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
                         db.log(campaign_id, "Human verification required on supplier profile", "SUPPLIER_PROFILE", "WARNING", sid); continue
-                    await profile_page.screenshot(path=f"data/{campaign_id}-supplier-{sid}-mic-profile.png", full_page=False)
+                    await _save_screenshot(profile_page, f"data/{campaign_id}-supplier-{sid}-mic-profile.png", campaign_id, "SUPPLIER_PROFILE", sid)
                     contact_tab, contact_tab_href = await _supplier_contact_us_tab(profile_page)
                     if contact_tab is None:
                         raise RuntimeError("Exact Contact Us tab was not found in the supplier profile navigation; Contact Now was not used")
@@ -574,7 +621,7 @@ async def run_campaign(campaign_id: str):
                         db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
                         db.log(campaign_id, "Human verification required on supplier Contact Us page", "MIC_CONTACT_US", "WARNING", sid); continue
                     contact_url = contact_page.url
-                    await contact_page.screenshot(path=f"data/{campaign_id}-supplier-{sid}-mic-contact.png", full_page=False)
+                    await _save_screenshot(contact_page, f"data/{campaign_id}-supplier-{sid}-mic-contact.png", campaign_id, "MIC_CONTACT_US", sid)
                     profile_text = ""
                     try: profile_text = await contact_page.locator("body").inner_text(timeout=2500)
                     except Exception: pass
@@ -611,7 +658,7 @@ async def run_campaign(campaign_id: str):
                     db.log(campaign_id, f"Clicked the labeled Website link and opened external site: {website}", "WEBSITE", supplier_id=sid)
                     homepage = website_page.url
                     if _is_mic(homepage): raise RuntimeError("Supplier website redirected back to Made-in-China")
-                    await website_page.screenshot(path=f"data/{campaign_id}-supplier-{sid}-official-home.png", full_page=False)
+                    await _save_screenshot(website_page, f"data/{campaign_id}-supplier-{sid}-official-home.png", campaign_id, "WEBSITE", sid)
                     business_link = await _business_contact_link(website_page, _host(homepage))
                     if business_link:
                         form_page = await _click_and_resolve_page(website_page, context, business_link)
@@ -633,7 +680,7 @@ async def run_campaign(campaign_id: str):
                                        form_map=form_map, status="INQUIRY_FORM_FOUND" if found_form else "FORM_NOT_FOUND",
                                        stage="Official inquiry form prepared for review" if found_form else "No suitable official inquiry form found")
                     if found_form:
-                        await form_page.screenshot(path=f"data/{campaign_id}-supplier-{sid}-inquiry-form.png", full_page=False)
+                        await _save_screenshot(form_page, f"data/{campaign_id}-supplier-{sid}-inquiry-form.png", campaign_id, "FORM", sid)
                         db.log(campaign_id, f"Official Contact Us form detected and mapped ({len([k for k in form_map if not k.startswith('__')])} fields). No inquiry was submitted.", "FORM", supplier_id=sid)
                     else:
                         db.log(campaign_id, "No suitable business inquiry form detected on official Contact Us page; no form was submitted", "FORM", "WARNING", sid)
