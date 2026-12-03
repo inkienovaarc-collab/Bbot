@@ -4,3 +4,5 @@
 .supplier-contact-line{font-size:10px;line-height:1.5;margin-bottom:3px;overflow-wrap:anywhere}.supplier-contact-line b{font-size:10px;color:#5c6c61}
 
 .panel-tools{display:flex;align-items:center;gap:10px}.copy-button{padding:7px 10px;font-size:10px;white-space:nowrap}@media(max-width:650px){.panel-tools{gap:6px;flex-wrap:wrap;justify-content:flex-end}.copy-button{padding:6px 8px}}
+
+.detail-actions .copy-button{background:#e2f0e7;color:#14583e;border:1px solid #b8d4c2}.detail-actions .copy-button:hover{background:#d3e9db}.detail-actions .copy-button:disabled{opacity:.55;cursor:wait}

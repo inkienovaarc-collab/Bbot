@@ -34,7 +34,7 @@ With **Show live browser window** enabled, the browser worker supports both scre
 1. Create a campaign with search phrase, target count, product details, contact identity, reply email, and message.
 2. Optionally enable campaign-level external submission authorization (off by default).
 3. Start discovery. Pause, resume, and stop are persistent campaign controls. Use **Delete** on a campaign card or in its detail view to permanently remove that campaign, its supplier records, and event log. Deletion requires its browser worker to be stopped and fully finished first. Campaigns, suppliers, and event logs are stored in SQLite at `data/bbot.sqlite3` (override with `BBOT_DB_PATH`). Interrupted `RUNNING` campaigns are recovered as `PAUSED` at service startup; intermediate supplier records can be retried once.
-4. Review supplier records and detected form mappings. Use **Copy review** and **Copy log** in the detail view to copy plain-text exports to the clipboard. The discovery worker never submits forms.
+4. Review supplier records and detected form mappings. Use **Copy supplier review** and **Copy processing log** in the campaign toolbar to copy plain-text exports to the clipboard; the log action fetches all persisted events, not only the currently visible page. The Issues total includes failed, verification-required, Website-not-found, and Contact Us/form-not-found suppliers. The discovery worker never submits forms.
 5. For an authorized campaign, explicitly click **Submit inquiry** for an individual supplier. A record becomes `SUBMITTED` only if a new success indicator appears after the click; otherwise it remains `SUBMISSION_UNCONFIRMED`.
 6. Export the campaign supplier report as CSV.
 
@@ -51,6 +51,6 @@ The live parser uses DOM anchors and visible text rather than coordinates. It fi
 
 ## Validation performed in this workspace (2026-12-01)
 
-**Passed:** Python compile check; 15 unit tests covering domain/profile filtering, supplier-name-vs-action labels, exact Contact Us and Website label discrimination, external-domain validation, private-host navigation blocking, contact extraction, inquiry composition, persistence, campaign deletion, and submission safeguards; JavaScript syntax check; and `git diff --check`. No suppliers were contacted.
+**Passed:** Python compile check; 18 unit tests covering domain/profile filtering, supplier-name-vs-action labels, exact Contact Us and Website label discrimination, external-site Contact Us matching, event pagination, issue counts, private-host navigation blocking, contact extraction, inquiry composition, persistence, campaign deletion, and submission safeguards; JavaScript syntax check; and `git diff --check`. No suppliers were contacted.
 
 **Not tested / blocked:** the Chromium binary could not be downloaded in this network-restricted environment. The corrected route (Supplier List → supplier name → supplier profile → profile Contact Us tab → Showroom Website → external supplier site → external Contact Us → form review) has not been exercised against the live site. Live navigation, supplier/contact capture, end-to-end resume, and form preparation remain to be verified in an environment with Chromium installed and permitted target-site access. No external inquiry was submitted.

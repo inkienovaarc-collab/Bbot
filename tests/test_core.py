@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 
 from app import db
-from app.engine import _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
+from app.main import events
+from app.engine import _contact_link_score, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
 
 
 class CoreTests(unittest.TestCase):
@@ -34,6 +35,15 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(_profile_key("https://juzhitrading.en.made-in-china.com/?utm_source=mic"), _profile_key("https://juzhitrading.en.made-in-china.com/"))
         self.assertFalse(_profile_url("https://www.made-in-china.com/product-abc.html"))
         self.assertFalse(_is_mic("https://made-in-china.com.attacker.example/company-abc"))
+
+    def test_external_supplier_contact_matching_handles_site_variations_safely(self):
+        self.assertEqual(_contact_link_score("Contact Us"), 12)
+        self.assertGreater(_contact_link_score("Get in touch"), 0)
+        self.assertGreater(_contact_link_score("Inquiry"), 0)
+        self.assertEqual(_contact_link_score("Technical support"), 0)
+        self.assertTrue(_same_supplier_site("https://www.shunshiglobal.com/contact-us/", "shunshiglobal.com"))
+        self.assertTrue(_same_supplier_site("https://contact.vendor.example/", "vendor.example"))
+        self.assertFalse(_same_supplier_site("https://vendor-example.attacker.test/", "vendor.example"))
 
     def test_external_supplier_website_must_leave_made_in_china(self):
         self.assertFalse(_is_external_supplier_website("https://vendor.en.made-in-china.com/", "https://vendor.en.made-in-china.com/contact-info.html"))
@@ -128,11 +138,30 @@ Unlabeled marketing copy that must not be treated as contact data."""
         with self.assertRaisesRegex(ValueError, "never retried"):
             asyncio.run(submit_one(sid))
 
+    def test_issue_count_includes_website_and_contact_page_failures(self):
+        with db.connect() as c:
+            for index, status in enumerate(("FAILED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "HUMAN_VERIFICATION_REQUIRED")):
+                c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                          ("c1", f"Supplier {index}", f"https://vendor{index}.example/", status, db.now(), db.now()))
+        self.assertEqual(db.stats("c1")["errors"], 4)
+
     def test_event_log_is_persistent(self):
         db.log("c1", "Saved event", "TEST")
         with db.connect() as c:
             row = c.execute("SELECT * FROM events WHERE campaign_id='c1'").fetchone()
         self.assertEqual(row["message"], "Saved event")
+
+    def test_processing_events_can_be_paginated_for_full_copy(self):
+        with db.connect() as c:
+            c.executemany("INSERT INTO events(campaign_id,timestamp,level,stage,message) VALUES(?,?,?,?,?)",
+                          [("c1", db.now(), "INFO", "TEST", f"event {i}") for i in range(205)])
+        newest = events("c1")
+        self.assertEqual(len(newest), 200)
+        cursor = min(item["id"] for item in newest)
+        older = events("c1", before=cursor)
+        self.assertEqual(len(older), 5)
+        self.assertFalse({item["id"] for item in newest} & {item["id"] for item in older})
+        self.assertEqual(len(newest + older), 205)
 
     def test_delete_campaign_cascades_supplier_and_event_data(self):
         with db.connect() as c:

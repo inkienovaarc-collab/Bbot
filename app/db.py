@@ -122,9 +122,10 @@ def stats(campaign_id: str):
     with connect() as c:
         rows = c.execute("SELECT status,COUNT(*) n FROM suppliers WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
     by = {r["status"]: r["n"] for r in rows}
+    issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND")
     return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED")),
             "submitted": by.get("SUBMITTED", 0), "unconfirmed": by.get("SUBMISSION_UNCONFIRMED", 0),
-            "skipped": by.get("SKIPPED", 0), "errors": by.get("FAILED", 0) + by.get("HUMAN_VERIFICATION_REQUIRED", 0),
+            "skipped": by.get("SKIPPED", 0), "errors": sum(by.get(status, 0) for status in issue_statuses),
             "by_status": by}
 
 

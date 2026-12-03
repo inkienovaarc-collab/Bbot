@@ -388,29 +388,104 @@ async def _open_external_supplier_website(page, context, control, website_href: 
     return destination
 
 
+def _same_supplier_site(url: str, expected_host: str) -> bool:
+    """Accept the supplier host and its www/ordinary subdomains, not unrelated domains."""
+    host = _host(url).removeprefix("www.")
+    expected = (expected_host or "").lower().removeprefix("www.")
+    return bool(host and expected and (host == expected or host.endswith("." + expected) or expected.endswith("." + host)))
+
+
+def _contact_link_score(label: str) -> int:
+    text = re.sub(r"\s+", " ", label or "").strip().casefold()
+    if not text or any(word in text for word in ("customer support", "technical support", "careers", "recruitment", "job application", "complaint", "returns")):
+        return 0
+    scores = {
+        "contact us": 12, "contact sales": 11, "sales contact": 11,
+        "get in touch": 10, "reach us": 9, "contact": 7,
+        "inquiry": 8, "enquiry": 8, "quotation": 7, "quote": 6,
+    }
+    return max((score for phrase, score in scores.items() if phrase in text), default=0)
+
+
 async def _business_contact_link(page, expected_host: str):
-    links = page.locator("a[href]")
-    matches = []
-    for i in range(min(await links.count(), 800)):
-        el = links.nth(i)
+    """Find supplier-site contact navigation across anchor, button, and menu-style controls."""
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=12000)
+    except PlaywrightTimeout:
+        pass
+
+    async def scan():
+        controls = page.locator("a[href],button,[role=button],[role=menuitem]")
+        matches = []
+        for i in range(min(await controls.count(), 1000)):
+            el = controls.nth(i)
+            try:
+                if not await el.is_visible() or not await el.is_enabled(): continue
+                label = " ".join(((await el.inner_text(timeout=250)).strip(), await el.get_attribute("aria-label") or "", await el.get_attribute("title") or "", await el.get_attribute("data-label") or ""))
+                score = _contact_link_score(label)
+                if not score: continue
+                href_attr = await el.get_attribute("href") or ""
+                if href_attr and href_attr.strip() not in ("#", "/#") and not href_attr.lower().startswith(("javascript:", "mailto:", "tel:")):
+                    href = urljoin(page.url, href_attr)
+                    if not _safe_public_url(href) or _is_mic(href) or not _same_supplier_site(href, expected_host): continue
+                    score += 4
+                else:
+                    tag = (await el.evaluate("e=>e.tagName.toLowerCase()")).casefold()
+                    role = await el.get_attribute("role") or ""
+                    onclick = await el.get_attribute("onclick") or ""
+                    if tag not in ("button", "a") and role not in ("button", "menuitem") and not onclick:
+                        continue
+                matches.append((score, el))
+            except Exception:
+                continue
+        return max(matches, key=lambda item: item[0])[1] if matches else None
+
+    result = await scan()
+    if result: return result
+
+    # Some company sites put Contact Us in a collapsed navigation menu. Expand only
+    # clearly identified navigation/menu controls, then scan the newly visible items.
+    menus = page.locator("button[aria-label*='menu' i],button[title*='menu' i],[role=button][aria-label*='menu' i],nav button[aria-expanded='false'],[role=navigation] button[aria-expanded='false']")
+    for i in range(min(await menus.count(), 12)):
+        menu = menus.nth(i)
         try:
-            if not await el.is_visible(): continue
-            label = " ".join(((await el.inner_text(timeout=250)).strip(), await el.get_attribute("aria-label") or "", await el.get_attribute("title") or "")).lower()
-            if any(word in label for word in ("customer support", "technical support", "careers", "recruitment", "job application")): continue
-            if not any(word in label for word in ("contact us", "inquiry", "enquiry", "get a quote", "request a quote", "sales inquiry", "sales contact")): continue
-            href = urljoin(page.url, await el.get_attribute("href") or "")
-            if not _safe_public_url(href) or _is_mic(href) or _host(href) != expected_host: continue
-            # Prefer explicit Contact Us; never choose customer service/recruitment navigation over sales inquiry.
-            score = 10 if "contact us" in label else 5
-            score += 2 if any(word in label for word in ("inquiry", "enquiry", "quote", "sales")) else 0
-            matches.append((score, el))
-        except Exception: continue
-    return max(matches, key=lambda item:item[0])[1] if matches else None
+            if not await menu.is_visible() or not await menu.is_enabled(): continue
+            await menu.click(timeout=2500)
+            result = await scan()
+            if result: return result
+        except Exception:
+            continue
+    return None
+
+
+async def _visible_navigation_summary(page, limit: int = 25) -> str:
+    """Collect a short diagnostic list of visible navigation controls without clicking them."""
+    controls = page.locator("nav a,nav button,[role=navigation] a,[role=navigation] button,header a,header button")
+    found = []
+    for i in range(min(await controls.count(), 160)):
+        control = controls.nth(i)
+        try:
+            if not await control.is_visible(): continue
+            label = re.sub(r"\s+", " ", (await control.inner_text(timeout=150)).strip())
+            label = label or (await control.get_attribute("aria-label") or await control.get_attribute("title") or "").strip()
+            href = await control.get_attribute("href") or ""
+            if not label and not href: continue
+            item = f"{label[:70]}{(' → ' + href[:160]) if href else ''}"
+            if item not in found: found.append(item)
+            if len(found) >= limit: break
+        except Exception:
+            continue
+    return "; ".join(found)
 
 
 async def _form_map(page, c: dict) -> dict:
     """Choose a visible, same-domain business form and map only its labeled fields."""
-    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    await page.wait_for_load_state("domcontentloaded", timeout=12000)
+    try:
+        await page.wait_for_selector("body", state="attached", timeout=5000)
+    except PlaywrightTimeout:
+        return {}
+    await page.evaluate("window.scrollTo(0, Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0))")
     business_words = ("inquiry", "enquiry", "quote", "quotation", "product", "sales", "procurement", "wholesale", "supplier", "business")
     unrelated_words = ("career", "recruitment", "job application", "technical support", "customer service", "complaint", "return request")
     forms = page.locator("form")
@@ -676,15 +751,19 @@ async def run_campaign(campaign_id: str):
                     await _save_screenshot(website_page, f"data/{campaign_id}-supplier-{sid}-official-home.png", campaign_id, "WEBSITE", sid)
                     business_link = await _business_contact_link(website_page, _host(homepage))
                     if business_link:
+                        link_label = " ".join(((await business_link.inner_text(timeout=300)).strip(), await business_link.get_attribute("aria-label") or "", await business_link.get_attribute("title") or "")).strip()
+                        db.log(campaign_id, f"Found supplier-site contact navigation control: {link_label or '(labeled control)'}", "OFFICIAL_CONTACT", supplier_id=sid)
                         form_page = await _click_and_resolve_page(website_page, context, business_link)
-                        if _is_mic(form_page.url) or _host(form_page.url) != _host(homepage):
-                            raise RuntimeError("Contact Us navigation left the supplier's official website domain")
+                        if _is_mic(form_page.url) or not _same_supplier_site(form_page.url, _host(homepage)):
+                            raise RuntimeError(f"Supplier Contact Us navigation left the supplier's official website domain: {form_page.url}")
                         contact_form_url = form_page.url
                         db.update_supplier(sid, inquiry_form_url=contact_form_url)
                         db.log(campaign_id, f"Clicked the official site's Contact Us / inquiry navigation: {contact_form_url}", "OFFICIAL_CONTACT", supplier_id=sid)
                     else:
-                        db.update_supplier(sid, status="FORM_NOT_FOUND", website_url=website, contact_page_url=contact_url, stage="Official Contact Us link not found", error="No same-domain Contact Us, inquiry, enquiry, sales, or quote navigation was identified")
-                        db.log(campaign_id, "No qualifying same-domain official Contact Us/inquiry link was found; did not substitute an unrelated homepage form", "OFFICIAL_CONTACT", "WARNING", sid)
+                        nav_summary = await _visible_navigation_summary(website_page)
+                        error_detail = "No visible same-site Contact Us, contact, get-in-touch, inquiry, enquiry, or quote navigation control was identified"
+                        db.update_supplier(sid, status="FORM_NOT_FOUND", website_url=website, contact_page_url=contact_url, stage="Official Contact Us link not found", error=error_detail)
+                        db.log(campaign_id, f"No qualifying supplier-site contact navigation was found; no unrelated form was used. Visible nav controls: {nav_summary or '(none detected)'}", "OFFICIAL_CONTACT", "WARNING", sid)
                         continue
                     if await _challenge(form_page):
                         db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", website_url=website, contact_page_url=contact_url, inquiry_form_url=contact_form_url, error="Human verification challenge detected on contact page.", stage="Verification required")

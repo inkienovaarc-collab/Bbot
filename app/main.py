@@ -179,10 +179,14 @@ async def submit(sid: int):
 
 
 @app.get("/api/campaigns/{cid}/events")
-def events(cid: str, after: int = 0):
+def events(cid: str, after: int = 0, before: int = 0):
     if not db.campaign(cid): raise HTTPException(404,"Campaign not found")
     with db.connect() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 200",(cid,after)).fetchall()]
+        if before > 0:
+            rows = c.execute("SELECT * FROM events WHERE campaign_id=? AND id>? AND id<? ORDER BY id DESC LIMIT 200", (cid, after, before)).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM events WHERE campaign_id=? AND id>? ORDER BY id DESC LIMIT 200", (cid, after)).fetchall()
+        return [dict(r) for r in rows]
 
 
 @app.get("/api/campaigns/{cid}/export.csv")
