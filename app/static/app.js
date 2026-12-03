@@ -1,5 +1,6 @@
-const $=s=>document.querySelector(s);let activeId=null,pollTimer=null;
+const $=s=>document.querySelector(s);let activeId=null,pollTimer=null,detailRefreshInFlight=false,currentCampaignData=null,lastEventId=0,renderedDetailId=null,actionsSignature='';
 const statusLabel=s=>(s||'CREATED').replaceAll('_',' ');
+function setTextIfChanged(element,value){if(element){const text=String(value??'');if(element.textContent!==text)element.textContent=text}}
 function alertMsg(t){const a=$('#alert');a.textContent=t;a.classList.remove('hidden');setTimeout(()=>a.classList.add('hidden'),6500)}
 const campaignFieldLabels={name:'Campaign name',product:'Product or search phrase',specs:'Product specifications',target_count:'Supplier target',location:'Supplier location',moq:'MOQ / target quantity',requirements:'Supplier requirements',company:'Company',contact_name:'Contact name',reply_email:'Reply email',phone:'Phone',country:'Country',inquiry_message:'Inquiry message',purchasing_info:'Purchasing information'};
 function validationMessage(detail){
@@ -21,12 +22,13 @@ $('#newCampaign').onclick=openModal;$('#emptyNew').onclick=openModal;$('#closeMo
 $('#campaignForm').addEventListener('input',e=>{if(e.target.name){e.target.removeAttribute('aria-invalid');$('#formError').classList.add('hidden')}});
 $('#campaignForm').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target),d=Object.fromEntries(f.entries());d.target_count=Number(d.target_count);d.submission_authorized=f.has('submission_authorized');d.show_browser=f.has('show_browser');const errorBox=$('#formError');errorBox.classList.add('hidden');errorBox.textContent='';$('#saveCampaign').disabled=true;try{const c=await api('/api/campaigns',{method:'POST',body:JSON.stringify(d)});closeModal();e.target.reset();await loadCampaigns();await showCampaign(c.id)}catch(err){errorBox.textContent=err.message;errorBox.classList.remove('hidden');if(err.field){const field=e.target.elements.namedItem(err.field);field?.setAttribute('aria-invalid','true');field?.focus()}else errorBox.scrollIntoView({block:'nearest'})}finally{$('#saveCampaign').disabled=false}});
 async function loadCampaigns(){const list=await api('/api/campaigns');$('#campaignCount').textContent=`${list.length} campaign${list.length===1?'':'s'}`;if(!list.length){$('#campaigns').innerHTML='<div class="empty"><div class="empty-icon">⌕</div><b>No campaigns yet</b><p>Create a campaign to begin supplier discovery.</p><button class="secondary" id="emptyNew">Create campaign</button></div>';$('#emptyNew').onclick=openModal;return}$('#campaigns').innerHTML=list.map(c=>`<article class="campaign-card" data-id="${c.id}"><div class="card-top"><span class="badge ${c.state.toLowerCase()}">${statusLabel(c.state)}</span><div class="card-top-actions"><span class="small-muted">${new Date(c.created_at).toLocaleDateString()}</span><button class="delete-campaign" data-id="${esc(c.id)}" data-name="${esc(c.name)}" aria-label="Delete ${esc(c.name)}">Delete</button></div></div><div class="card-title">${esc(c.name)}</div><div class="card-product">${esc(c.product)} · target ${c.target_count}</div><div class="card-stats"><div><b>${c.stats.discovered}</b><small>Discovered</small></div><div><b>${c.stats.processed}</b><small>Processed</small></div><div><b>${c.stats.submitted}</b><small>Submitted</small></div><div><b>${c.stats.errors}</b><small>Issues</small></div></div><div class="card-foot"><span>${esc(c.stage||'Campaign saved')}</span><span>${c.show_browser?'Visible browser · ':''}${c.submission_authorized?'Authorized · per-supplier confirm':'Prepare only'}</span></div></article>`).join('');document.querySelectorAll('.campaign-card').forEach(el=>el.onclick=()=>showCampaign(el.dataset.id));document.querySelectorAll('.delete-campaign').forEach(b=>b.onclick=e=>{e.stopPropagation();deleteCampaign(b.dataset.id,b.dataset.name)})}
-async function deleteCampaign(id,name){if(!confirm(`Delete “${name}”? This permanently removes the campaign, supplier records, and processing log from this database. This cannot be undone.`))return;try{await api(`/api/campaigns/${encodeURIComponent(id)}`,{method:'DELETE'});if(activeId===id){activeId=null;clearInterval(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden')}await loadCampaigns()}catch(err){alertMsg(err.message)}}
+async function deleteCampaign(id,name){if(!confirm(`Delete “${name}”? This permanently removes the campaign, supplier records, and processing log from this database. This cannot be undone.`))return;try{await api(`/api/campaigns/${encodeURIComponent(id)}`,{method:'DELETE'});if(activeId===id){activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden')}await loadCampaigns()}catch(err){alertMsg(err.message)}}
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function urlLink(v){if(!v)return '<span class="small-muted">—</span>';let safe;try{const parsed=new URL(v);if(!['http:','https:'].includes(parsed.protocol))return '<span class="small-muted">—</span>';safe=parsed.href}catch{return '<span class="small-muted">—</span>'}return `<a class="link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(v)}</a>`}
 function isMicUrl(v){try{let host=new URL(v).hostname.toLowerCase();if(host.startsWith('www.'))host=host.slice(4);return host==='made-in-china.com'||host.endsWith('.made-in-china.com')}catch{return false}}
 function externalSupplierLink(v){return !v?'<span class="small-muted">Not verified yet</span>':isMicUrl(v)?'<span class="small-muted">Rejected — Made-in-China URL is not the supplier’s external website</span>':urlLink(v)}
-async function showCampaign(id){activeId=id;$('#campaignListView').classList.add('hidden');$('#detailView').classList.remove('hidden');await refreshDetail();clearInterval(pollTimer);pollTimer=setInterval(async()=>{if(activeId===id)await refreshDetail(true)},2500)}
+async function showCampaign(id){clearTimeout(pollTimer);activeId=id;renderedDetailId=null;currentCampaignData=null;lastEventId=0;actionsSignature='';$('#campaignListView').classList.add('hidden');$('#detailView').classList.remove('hidden');await refreshDetail();if(activeId===id)scheduleCampaignPoll(id)}
+function scheduleCampaignPoll(id){clearTimeout(pollTimer);pollTimer=setTimeout(async()=>{if(activeId!==id)return;await refreshDetail(true);if(activeId===id)scheduleCampaignPoll(id)},2500)}
 async function copyText(text,label){let area;try{let copied=false;try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);copied=true}}catch{}if(!copied){area=document.createElement('textarea');area.value=text;area.setAttribute('readonly','');area.style.position='fixed';area.style.left='-10000px';area.style.top='0';document.body.appendChild(area);area.focus();area.select();area.setSelectionRange(0,area.value.length);copied=document.execCommand('copy');if(!copied){area.style.left='12px';area.style.top='12px';area.style.width='90vw';area.style.height='40vh';area.removeAttribute('readonly');area.focus();area.select();alertMsg(`Clipboard permission was blocked. The ${label.toLowerCase()} text is selected; press Ctrl+C to copy it.`);return}}alertMsg(`${label} copied to clipboard.`)}catch(err){alertMsg(`Could not copy ${label.toLowerCase()}: ${err.message}`)}finally{if(area?.isConnected&&area.style.left==='-10000px')area.remove()}}
 async function fetchAllEvents(campaignId){let before=0,all=[];while(true){const batch=await api(`/api/campaigns/${encodeURIComponent(campaignId)}/events?before=${before}`);if(!batch.length)break;all.push(...batch);const oldest=Math.min(...batch.map(event=>event.id));if(batch.length<200||oldest<=0)break;before=oldest}return all.sort((a,b)=>a.id-b.id)}
 function supplierReviewText(c){
@@ -55,11 +57,126 @@ function supplierRow(s,c){
  const labels={contact_person:'Contact person',position:'Title / position',phone:'Phone',mobile:'Mobile',fax:'Fax',address:'Address',email:'Email',country:'Country'};
  const contactInfo=Object.entries(contact).filter(([k,v])=>labels[k]&&v).map(([k,v])=>`<div class="supplier-contact-line"><b>${labels[k]}:</b> ${esc(v)}</div>`).join('')||`<span class="small-muted">${s.contact_page_url?'No labeled public contact details found on the opened supplier Contact Us page.':'Not captured yet — supplier Contact Us tab has not been reached.'}</span>`;
  const micContactPage=s.contact_page_url?`<div class="small-muted">Supplier profile Contact Us tab:</div>${urlLink(s.contact_page_url)}`:'<span class="small-muted">Supplier Contact Us tab not reached yet</span>';
- return `<tr><td><b>${esc(s.name)}</b><div class="small-muted">Profile: ${urlLink(s.profile_url)}</div></td><td>${contactInfo}</td><td>${micContactPage}</td><td>${externalSupplierLink(s.website_url)}</td><td>${s.inquiry_form_url&&!isMicUrl(s.inquiry_form_url)?urlLink(s.inquiry_form_url):'<span class="small-muted">Not found yet</span>'}</td><td><span class="status ${esc(s.status)}">${statusLabel(s.status)}</span><div class="small-muted">${esc(s.stage||'')}</div></td><td>${formInfo||'<span class="small-muted">No field mapping</span>'}${review}${s.error?`<div class="small-muted" style="color:#a13d35;margin-top:5px">${esc(s.error)}</div>`:''}</td><td>${s.submission_timestamp?esc(new Date(s.submission_timestamp).toLocaleString()):'—'}${canSubmit?`<br><button class="primary submit-one" data-sid="${s.id}">Submit inquiry</button>`:''}</td></tr>`
+ const renderVersion=esc(JSON.stringify([s,c.submission_authorized]));
+ return `<tr data-supplier-id="${s.id}" data-render-version="${renderVersion}"><td><b>${esc(s.name)}</b><div class="small-muted">Profile: ${urlLink(s.profile_url)}</div></td><td>${contactInfo}</td><td>${micContactPage}</td><td>${externalSupplierLink(s.website_url)}</td><td>${s.inquiry_form_url&&!isMicUrl(s.inquiry_form_url)?urlLink(s.inquiry_form_url):'<span class="small-muted">Not found yet</span>'}</td><td><span class="status ${esc(s.status)}">${statusLabel(s.status)}</span><div class="small-muted">${esc(s.stage||'')}</div></td><td>${formInfo||'<span class="small-muted">No field mapping</span>'}${review}${s.error?`<div class="small-muted" style="color:#a13d35;margin-top:5px">${esc(s.error)}</div>`:''}</td><td>${s.submission_timestamp?esc(new Date(s.submission_timestamp).toLocaleString()):'—'}${canSubmit?`<br><button class="primary submit-one" data-sid="${s.id}">Submit inquiry</button>`:''}</td></tr>`
 }
-async function refreshDetail(silent=false){if(!activeId)return;try{const c=await api(`/api/campaigns/${activeId}`);const st=c.stats;$('#detailView').innerHTML=`<button class="back" id="back">← All campaigns</button><div class="detail-head"><div><div class="eyebrow">${esc(c.name)}</div><h1>${esc(c.product)}</h1><div class="small-muted">Campaign ${c.id.slice(0,8)} · ${esc(c.stage||'Idle')}</div></div><div class="detail-actions">${c.state==='RUNNING'?'<button class="secondary" id="pause">Ⅱ Pause</button>':c.state==='PAUSED'||c.state==='CREATED'||c.state==='FAILED'||c.state==='STOPPED'?'<button class="primary" id="resume">▶ '+(c.state==='CREATED'?'Start':'Resume')+'</button>':''}${!['STOPPED','COMPLETED'].includes(c.state)?'<button class="secondary" id="stop">■ Stop</button>':''}<a class="secondary" href="/api/campaigns/${c.id}/export.csv">↓ Export CSV</a>${!c.submission_authorized?'<button class="secondary" id="authorize">Authorize submissions</button>':''}<button type="button" class="secondary copy-button" id="copySupplierReview">Copy supplier review</button><button type="button" class="secondary copy-button" id="copyProcessingLog">Copy processing log</button><button class="danger" id="deleteCampaignDetail">Delete campaign</button></div></div><div class="metric-row"><div class="metric"><b>${st.discovered}</b><span>Discovered</span></div><div class="metric"><b>${st.processed}</b><span>Processed</span></div><div class="metric"><b>${st.submitted}</b><span>Confirmed sends</span></div><div class="metric"><b>${st.unconfirmed}</b><span>Unconfirmed</span></div><div class="metric"><b>${st.errors}</b><span>Issues</span></div></div><div class="panel"><div class="panel-head"><b>Supplier review</b><small>${c.suppliers.length} records · Live database state</small></div><div class="table-wrap"><table><thead><tr><th>Supplier / profile</th><th>Supplier contact information</th><th>Made-in-China supplier Contact Us page</th><th>Official website</th><th>Supplier Contact Us page</th><th>Status</th><th>Detected form fields / issue</th><th>Submission</th></tr></thead><tbody>${c.suppliers.length?c.suppliers.map(s=>supplierRow(s,c)).join(''):'<tr><td colspan="8" class="small-muted">No supplier records yet. Start the campaign to query live Made-in-China results.</td></tr>'}</tbody></table></div><div class="authorization">${c.submission_authorized?'Campaign-level authorization is enabled; each supplier still requires a separate Submit inquiry click and confirmation.':'Prepare-only mode: no external inquiries can be submitted. Enable campaign authorization only when ready.'} The engine never retries a potentially sent inquiry. Supplier location is included in the search phrase; freeform requirements are relayed in the draft and are not independently verified.</div></div><div class="panel"><div class="panel-head"><b>Processing log</b><small>Persisted events</small></div><div class="log-list" id="logs"></div></div>`;
-$('#back').onclick=()=>{activeId=null;clearInterval(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns()};$('#deleteCampaignDetail')?.addEventListener('click',()=>deleteCampaign(c.id,c.name));$('#pause')?.addEventListener('click',()=>doAction('pause'));$('#resume')?.addEventListener('click',()=>doAction(c.state==='CREATED'?'start':'resume'));$('#stop')?.addEventListener('click',()=>doAction('stop'));$('#authorize')?.addEventListener('click',async()=>{if(!confirm('Authorize external inquiry submission for this campaign? Each supplier will still require separate confirmation.'))return;try{await api(`/api/campaigns/${activeId}/authorize-submissions`,{method:'POST'});await refreshDetail()}catch(e){alertMsg(e.message)}});document.querySelectorAll('.submit-one').forEach(b=>b.onclick=async e=>{e.stopPropagation();const row=c.suppliers.find(x=>x.id===Number(b.dataset.sid));if(!confirm(`Send the inquiry to ${row?.name}? This sends external business information and will not be automatically retried.`))return;b.disabled=true;try{await api(`/api/suppliers/${b.dataset.sid}/submit`,{method:'POST'});await refreshDetail()}catch(err){alertMsg(err.message);b.disabled=false}});
-const logs=await api(`/api/campaigns/${activeId}/events`),orderedLogs=logs.slice().reverse();$('#logs').innerHTML=orderedLogs.length?orderedLogs.map(l=>`<div class="log-row ${l.level==='ERROR'?'error':''}"><time>${new Date(l.timestamp).toLocaleString()}</time><span class="stage">${esc(l.stage)}</span><span>${esc(l.message)}</span></div>`).join(''):'<div class="small-muted" style="padding:14px">No processing events.</div>';$('#copySupplierReview')?.addEventListener('click',()=>copyText(supplierReviewText(c),'Supplier review'));$('#copyProcessingLog')?.addEventListener('click',async()=>{const button=$('#copyProcessingLog');if(button)button.disabled=true;try{const allEvents=await fetchAllEvents(c.id);await copyText(processingLogText(c,allEvents),'Processing log')}catch(err){alertMsg(`Could not load processing log: ${err.message}`)}finally{if(button)button.disabled=false}});
-}catch(err){if(!silent)alertMsg(err.message)}}
+function renderDetailShell(c){
+ $('#detailView').innerHTML=`<button class="back" id="back">← All campaigns</button><div class="detail-head"><div><div class="eyebrow" id="detailCampaignName"></div><h1 id="detailProduct"></h1><div class="small-muted" id="detailCampaignMeta"></div></div><div class="detail-actions" id="detailActions"></div></div><div class="metric-row"><div class="metric"><b id="metricDiscovered">0</b><span>Discovered</span></div><div class="metric"><b id="metricProcessed">0</b><span>Processed</span></div><div class="metric"><b id="metricSubmitted">0</b><span>Confirmed sends</span></div><div class="metric"><b id="metricUnconfirmed">0</b><span>Unconfirmed</span></div><div class="metric"><b id="metricErrors">0</b><span>Issues</span></div></div><div class="panel"><div class="panel-head"><b>Supplier review</b><small id="supplierCount">0 records · Live database state</small></div><div class="table-wrap"><table><thead><tr><th>Supplier / profile</th><th>Supplier contact information</th><th>Made-in-China supplier Contact Us page</th><th>Official website</th><th>Supplier Contact Us page</th><th>Status</th><th>Detected form fields / issue</th><th>Submission</th></tr></thead><tbody id="supplierBody"><tr data-empty="true"><td colspan="8" class="small-muted">No supplier records yet. Start the campaign to query live Made-in-China results.</td></tr></tbody></table></div><div class="authorization" id="campaignAuthorization"></div></div><div class="panel"><div class="panel-head"><b>Processing log</b><small>Persisted events</small></div><div class="log-list" id="logs"><div data-empty="true" class="small-muted" style="padding:14px">Loading processing events…</div></div></div>`;
+ renderedDetailId=c.id;
+ bindDetailViewEvents();
+}
+function updateDetailActions(c){
+ const signature=JSON.stringify([c.state,c.submission_authorized,c.id]);
+ if(signature===actionsSignature)return;
+ actionsSignature=signature;
+ $('#detailActions').innerHTML=`${c.state==='RUNNING'?'<button class="secondary" id="pause">Ⅱ Pause</button>':c.state==='PAUSED'||c.state==='CREATED'||c.state==='FAILED'||c.state==='STOPPED'?'<button class="primary" id="resume">▶ '+(c.state==='CREATED'?'Start':'Resume')+'</button>':''}${!['STOPPED','COMPLETED'].includes(c.state)?'<button class="secondary" id="stop">■ Stop</button>':''}<a class="secondary" href="/api/campaigns/${encodeURIComponent(c.id)}/export.csv">↓ Export CSV</a>${!c.submission_authorized?'<button class="secondary" id="authorize">Authorize submissions</button>':''}<button type="button" class="secondary copy-button" id="copySupplierReview">Copy supplier review</button><button type="button" class="secondary copy-button" id="copyProcessingLog">Copy processing log</button><button class="danger" id="deleteCampaignDetail">Delete campaign</button>`;
+}
+function syncSupplierRows(c){
+ const body=$('#supplierBody');
+ const suppliers=c.suppliers||[];
+ setTextIfChanged($('#supplierCount'),`${suppliers.length} record${suppliers.length===1?'':'s'} · Live database state`);
+ if(!suppliers.length){
+  if(body.querySelector('tr[data-supplier-id]')||!body.querySelector('[data-empty]'))body.innerHTML='<tr data-empty="true"><td colspan="8" class="small-muted">No supplier records yet. Start the campaign to query live Made-in-China results.</td></tr>';
+  return;
+ }
+ body.querySelector('[data-empty]')?.remove();
+ const ids=new Set(suppliers.map(s=>String(s.id)));
+ suppliers.forEach((supplier,index)=>{
+  const selector=`tr[data-supplier-id="${Number(supplier.id)}"]`;
+  let row=body.querySelector(selector);
+  const signature=JSON.stringify([supplier,c.submission_authorized]);
+  if(!row||row.dataset.renderVersion!==signature){
+   const template=document.createElement('template');
+   template.innerHTML=supplierRow(supplier,c).trim();
+   const updated=template.content.firstElementChild;
+   if(row)row.replaceWith(updated);else row=updated;
+   row=updated;
+  }
+  const atPosition=body.children[index];
+  if(atPosition!==row)body.insertBefore(row,atPosition||null);
+ });
+ for(const row of Array.from(body.querySelectorAll('tr[data-supplier-id]'))){
+  if(!ids.has(row.dataset.supplierId))row.remove();
+ }
+}
+function appendProcessingEvents(events){
+ const log=$('#logs');
+ if(!events.length){if(lastEventId===0)log.innerHTML='<div data-empty="true" class="small-muted" style="padding:14px">No processing events.</div>';return}
+ const wasAtBottom=log.scrollTop+log.clientHeight>=log.scrollHeight-24;
+ log.querySelector('[data-empty]')?.remove();
+ for(const event of events.slice().sort((a,b)=>a.id-b.id)){
+  if(event.id<=lastEventId)continue;
+  const row=document.createElement('div');row.className=`log-row ${event.level==='ERROR'?'error':''}`;
+  const time=document.createElement('time');time.textContent=new Date(event.timestamp).toLocaleString();
+  const stage=document.createElement('span');stage.className='stage';stage.textContent=event.stage||'';
+  const message=document.createElement('span');message.textContent=event.message||'';
+  row.append(time,stage,message);log.appendChild(row);lastEventId=Math.max(lastEventId,event.id);
+ }
+ if(wasAtBottom)log.scrollTop=log.scrollHeight;
+}
+async function fetchEventsAfter(campaignId,afterId){
+ let before=0,all=[];
+ while(true){
+  const query=`after=${afterId}${before?`&before=${before}`:''}`;
+  const batch=await api(`/api/campaigns/${encodeURIComponent(campaignId)}/events?${query}`);
+  if(!batch.length)break;
+  all.push(...batch);
+  if(batch.length<200)break;
+  const oldest=Math.min(...batch.map(event=>event.id));
+  if(oldest<=afterId||oldest===before)break;
+  before=oldest;
+ }
+ return all.filter(event=>event.id>afterId).sort((a,b)=>a.id-b.id);
+}
+function bindDetailViewEvents(){
+ const root=$('#detailView');
+ root.onclick=async event=>{
+  const button=event.target.closest('button');if(!button)return;
+  if(button.id==='back'){activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns();return}
+  if(button.id==='pause'){await doAction('pause');return}
+  if(button.id==='resume'){await doAction(currentCampaignData?.state==='CREATED'?'start':'resume');return}
+  if(button.id==='stop'){await doAction('stop');return}
+  if(button.id==='authorize'){
+   if(!confirm('Authorize external inquiry submission for this campaign? Each supplier will still require separate confirmation.'))return;
+   try{await api(`/api/campaigns/${activeId}/authorize-submissions`,{method:'POST'});await refreshDetail()}catch(err){alertMsg(err.message)}return;
+  }
+  if(button.id==='deleteCampaignDetail'){if(currentCampaignData)await deleteCampaign(currentCampaignData.id,currentCampaignData.name);return}
+  if(button.id==='copySupplierReview'){if(currentCampaignData)copyText(supplierReviewText(currentCampaignData),'Supplier review');return}
+  if(button.id==='copyProcessingLog'){
+   button.disabled=true;
+   try{const allEvents=await fetchAllEvents(activeId);await copyText(processingLogText(currentCampaignData,allEvents),'Processing log')}catch(err){alertMsg(`Could not load processing log: ${err.message}`)}finally{button.disabled=false}
+   return;
+  }
+  if(button.classList.contains('submit-one')){
+   const supplier=currentCampaignData?.suppliers.find(item=>item.id===Number(button.dataset.sid));
+   if(!confirm(`Send the inquiry to ${supplier?.name}? This sends external business information and will not be automatically retried.`))return;
+   button.disabled=true;
+   try{await api(`/api/suppliers/${button.dataset.sid}/submit`,{method:'POST'});await refreshDetail()}catch(err){alertMsg(err.message);button.disabled=false}
+  }
+ };
+}
+async function refreshDetail(silent=false){
+ if(!activeId||detailRefreshInFlight)return;
+ const requestedId=activeId;detailRefreshInFlight=true;
+ try{
+  const c=await api(`/api/campaigns/${encodeURIComponent(requestedId)}`);
+  if(activeId!==requestedId)return;
+  currentCampaignData=c;
+  if(renderedDetailId!==c.id)renderDetailShell(c);
+  setTextIfChanged($('#detailCampaignName'),c.name||'');
+  setTextIfChanged($('#detailProduct'),c.product||'');
+  setTextIfChanged($('#detailCampaignMeta'),`Campaign ${c.id.slice(0,8)} · ${c.stage||'Idle'}`);
+  setTextIfChanged($('#metricDiscovered'),c.stats.discovered);
+  setTextIfChanged($('#metricProcessed'),c.stats.processed);
+  setTextIfChanged($('#metricSubmitted'),c.stats.submitted);
+  setTextIfChanged($('#metricUnconfirmed'),c.stats.unconfirmed);
+  setTextIfChanged($('#metricErrors'),c.stats.errors);
+  updateDetailActions(c);
+  syncSupplierRows(c);
+  setTextIfChanged($('#campaignAuthorization'),c.submission_authorized?'Campaign-level authorization is enabled; each supplier still requires a separate Submit inquiry click and confirmation. The engine never retries a potentially sent inquiry. Supplier location is included in the search phrase; freeform requirements are relayed in the draft and are not independently verified.':'Prepare-only mode: no external inquiries can be submitted. Enable campaign authorization only when ready. The engine never retries a potentially sent inquiry. Supplier location is included in the search phrase; freeform requirements are relayed in the draft and are not independently verified.');
+  const newEvents=lastEventId?await fetchEventsAfter(c.id,lastEventId):await api(`/api/campaigns/${encodeURIComponent(c.id)}/events`);
+  if(activeId===requestedId)appendProcessingEvents(newEvents);
+ }catch(err){if(!silent)alertMsg(err.message)}finally{detailRefreshInFlight=false}
+}
 async function doAction(action){try{await api(`/api/campaigns/${activeId}/${action}`,{method:'POST'});await refreshDetail()}catch(e){alertMsg(e.message)}}
-$('#navCampaigns').onclick=()=>{activeId=null;clearInterval(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns()};loadCampaigns().catch(e=>alertMsg(e.message));
+$('#navCampaigns').onclick=()=>{activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns()};loadCampaigns().catch(e=>alertMsg(e.message));
