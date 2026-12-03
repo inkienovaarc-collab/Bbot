@@ -8,3 +8,5 @@
 .detail-actions .copy-button{background:#e2f0e7;color:#14583e;border:1px solid #b8d4c2}.detail-actions .copy-button:hover{background:#d3e9db}.detail-actions .copy-button:disabled{opacity:.55;cursor:wait}
 
 .form-error{grid-column:span 2;padding:10px 12px;border:1px solid #efc5c0;border-radius:5px;background:#fff1ef;color:#922f28;font-size:12px;line-height:1.5}.field-hint{font-size:10px;color:#7a857d;font-weight:400}.form-grid [aria-invalid="true"]{border-color:#b84238;box-shadow:0 0 0 2px #b8423820}
+.campaign-step{min-height:180px}.supplier-email-list{margin-top:6px;padding-top:5px;border-top:1px solid #edf0ed;font-size:10px}.supplier-email-list>div{margin-top:4px;overflow-wrap:anywhere}.supplier-email-list small,.draft-fields small{display:block;color:#79877e;font-size:9px;font-weight:400;margin-top:2px}.supplier-email-list .link{font-size:9px}
+.status.PREPARED_FOR_REVIEW{background:#e3f4e8;color:#21613c}.status.FORM_FOUND_FIELD_MAPPING_INCOMPLETE,.status.FORM_FOUND_NEEDS_REVIEW,.status.FORM_FOUND_VALIDATION_FAILED,.status.FORM_FOUND_DESTINATION_UNVERIFIED,.status.FORM_INACCESSIBLE{background:#fff3db;color:#8b641d}

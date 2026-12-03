@@ -6,8 +6,14 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from app import db
-from app.main import CampaignIn, events
-from app.engine import _contact_link_score, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
+from app.main import CampaignIn, create_campaign, events
+from app.engine import _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, prepare_one, submit_one
+
+
+class _EmailPage:
+    url = "https://supplier.example/contact"
+    async def evaluate(self, _script):
+        return {"url":self.url, "text":"Sales: hello@supplier.example and support@supplier.example", "mailtos":["mailto:sales@supplier.example?subject=Hi"]}
 
 
 class CoreTests(unittest.TestCase):
@@ -88,6 +94,14 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(_public_email("No email listed"), "")
         self.assertEqual(_public_email("From: buyer@client.test; Sales: sales@vendor.test", ("buyer@client.test",)), "sales@vendor.test")
 
+    def test_collects_multiple_supplier_emails_with_page_source_and_excludes_campaign_email(self):
+        found = asyncio.run(_emails_from_page(_EmailPage(), ("buyer@example.org",)))
+        self.assertEqual({item["email"].lower() for item in found}, {"hello@supplier.example", "support@supplier.example", "sales@supplier.example"})
+        self.assertTrue(all(item["source_url"] == _EmailPage.url for item in found))
+        merged = _merge_supplier_emails(found, [{"email":"sales@supplier.example","source_url":"https://other.example"},{"email":"new@supplier.example","source_url":"https://other.example/contact"}])
+        self.assertEqual(len(merged), 4)
+        self.assertEqual(merged[-1]["source_url"], "https://other.example/contact")
+
     def test_labeled_public_supplier_contact_details(self):
         text = """Contact Person:
 Alice Chen
@@ -117,6 +131,24 @@ Unlabeled marketing copy that must not be treated as contact data."""
         payload["inquiry_message"] = "Test."
         self.assertEqual(CampaignIn(**payload).inquiry_message, "Test.")
 
+    def test_new_campaign_stores_its_own_sourcing_contact_details_and_verification_flags(self):
+        created = create_campaign(CampaignIn(
+            name="Campaign-specific sourcing", product="valves", target_count=1,
+            company="Proxima Group", first_name="", last_name="", job_title="",
+            address="10 Main Street", address2="Suite 4", city="Atlanta", region="Georgia", postal_code="30303",
+            country="United States", website="https://proxima.example", reply_email="unverified@example.org",
+            email_verified=False, phone="historical phone", phone_verified=False,
+            inquiry_message="Please provide a quotation."))
+        saved = db.campaign(created["id"])
+        self.assertEqual(saved["address"], "10 Main Street")
+        self.assertEqual(saved["region"], "Georgia")
+        self.assertEqual(saved["website"], "https://proxima.example")
+        self.assertFalse(saved["email_verified"])
+        self.assertFalse(saved["phone_verified"])
+        self.assertEqual(saved["first_name"], "")
+        self.assertEqual(saved["last_name"], "")
+        self.assertEqual(saved["job_title"], "")
+
     def test_inquiry_message_preserves_user_text_and_only_user_details(self):
         c = db.campaign("c1")
         message = _message(c)
@@ -141,6 +173,28 @@ Unlabeled marketing copy that must not be treated as contact data."""
         self.assertEqual(saved["contact_details"]["phone"], "+86 123")
         self.assertTrue(saved["contact_now_target_url"].endswith("/contact/vendor"))
         self.assertEqual(db.stats("c1")["processed"], 1)
+
+    def test_form_preparation_requires_visible_browser_mode(self):
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Vendor", "https://www.made-in-china.com/company-vendor-prepare.html", "INQUIRY_FORM_FOUND", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        with self.assertRaisesRegex(ValueError, "Visible browser mode"):
+            asyncio.run(prepare_one(sid))
+        self.assertEqual(db.get_supplier(sid)["status"], "INQUIRY_FORM_FOUND")
+
+    def test_submission_requires_a_prepared_live_review_session(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET submission_authorized=1 WHERE id='c1'")
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Prepared vendor", "https://www.made-in-china.com/company-prepared.html", "PREPARED_FOR_REVIEW", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        db.update_supplier(sid, form_map={"__form__":{"detected_status":"INQUIRY_FORM_FOUND"}})
+        with self.assertRaisesRegex(ValueError, "visible prepared browser session"):
+            asyncio.run(submit_one(sid))
+        current = db.get_supplier(sid)
+        self.assertEqual(current["status"], "PREPARED_FOR_REVIEW")
+        self.assertEqual(current["submission_timestamp"], "")
 
     def test_duplicate_successful_supplier_cannot_be_submitted_again(self):
         with db.connect() as c:

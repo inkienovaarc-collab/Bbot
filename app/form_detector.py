@@ -73,6 +73,13 @@ _DOM_SCAN = r"""() => {
    if (el.getAttribute('name')) return tag+'[name='+JSON.stringify(el.getAttribute('name'))+']';
    return tag;
  };
+ const submitSelectorFor=el=>{
+   if (el.id) return '#'+CSS.escape(el.id);
+   const tag=el.tagName.toLowerCase(), type=attr(el,'type').toLowerCase();
+   if (tag==='input') return 'input[type='+JSON.stringify(type)+']';
+   if (tag==='button') return type ? 'button[type='+JSON.stringify(type)+']' : 'button:not([type])';
+   return tag;
+ };
  const nthIndex=(list, el)=>list.indexOf(el);
  const rootOf=el=>el.getRootNode();
  const parentOf=el=>el.parentElement || (rootOf(el).host || null);
@@ -167,7 +174,10 @@ _DOM_SCAN = r"""() => {
      })).slice(0,20),
      submit_label:submitButton ? (textOf(submitButton)||attr(submitButton,'aria-label')||attr(submitButton,'value')).slice(0,140) : '',
      submit_button_enabled:!!(submitButton && !submitButton.disabled && attr(submitButton,'aria-disabled')!=='true'),
-     submit_button_tag:submitButton ? submitButton.tagName.toLowerCase() : ''
+     submit_button_tag:submitButton ? submitButton.tagName.toLowerCase() : '',
+     submit_button_type:submitButton ? attr(submitButton,'type').toLowerCase() : '',
+     submit_button_selector:submitButton ? submitSelectorFor(submitButton) : '',
+     submit_button_index:submitButton ? deep(scope,submitSelectorFor(submitButton)).indexOf(submitButton) : -1
    });
  }
  const bodyText=document.body ? textOf(document.body) : '';
@@ -190,9 +200,16 @@ _WORD_PATTERNS = {
     "email": re.compile(r"\b(?:e[ -]?mail|email address)\b", re.I),
     "message": re.compile(r"\b(?:message|inquir(?:y|ies)|enquir(?:y|ies)|need|needs|requirement|requirements|details?|describe|description|comments?|specifications?|product requirements|your request|type your need|tell us more)\b", re.I),
     "name": re.compile(r"\b(?:name|full name|contact person|your name)\b", re.I),
-    "company": re.compile(r"\b(?:company|business|organization|organisation|corporate)\b", re.I),
+    "company": re.compile(r"\b(?:company(?:\s+name)?|business\s+name|organization(?:\s+name)?|organisation(?:\s+name)?|corporate\s+name)\b", re.I),
     "phone": re.compile(r"\b(?:phone|telephone|mobile|whatsapp|tel)\b", re.I),
     "country": re.compile(r"\b(?:country|nation)\b", re.I),
+    "job_title": re.compile(r"\b(?:job\s+title|position|title)\b", re.I),
+    "address2": re.compile(r"\b(?:address\s+line\s*2|apt(?:artment)?|suite|unit)\b", re.I),
+    "address": re.compile(r"\b(?:(?:street|company|business|mailing)\s+)?address(?:\s+line\s*1)?\b(?!\s*2)", re.I),
+    "city": re.compile(r"\b(?:city|town)\b", re.I),
+    "state": re.compile(r"\b(?:state|province|region)\b", re.I),
+    "postal_code": re.compile(r"\b(?:zip(?:\s+code)?|postal\s+code)\b", re.I),
+    "website": re.compile(r"\b(?:company\s+website|business\s+website|website|web\s+site)\b", re.I),
     "product": re.compile(r"\b(?:product|item|interested in)\b", re.I),
     "subject": re.compile(r"\b(?:subject|topic)\b", re.I),
     "quantity": re.compile(r"\b(?:quantity|qty|moq|order volume)\b", re.I),
@@ -219,7 +236,16 @@ def classify_field(field: dict, candidate_context: str = "", group_roles: set[st
                                 field.get("id", ""), field.get("title", ""), field.get("nearby", ""))))
     if typ == "email" or _WORD_PATTERNS["email"].search(hint): return "email", "attribute-or-label"
     if typ in ("tel", "telephone") or _WORD_PATTERNS["phone"].search(hint): return "phone", "attribute-or-label"
-    for role in ("message", "company", "name", "country", "product", "subject", "quantity"):
+    # Composite labels such as “Name / Company Name” have two plausible meanings.
+    # Never select one interpretation from an ambiguous supplier label.
+    has_name = bool(re.search(r"\b(?:your name|full name|contact name|contact person|first name|last name)\b", hint))
+    has_company = bool(re.search(r"\b(?:company|business|organization|organisation)\b", hint))
+    ambiguous_name_company = has_name and has_company or bool(re.search(r"\bname\s*(?:/|&|\bor\b)\s*(?:company|business)\b|\b(?:company|business)\s*(?:/|&|\bor\b)\s*name\b", hint))
+    if ambiguous_name_company: return None, "ambiguous-name-company-label"
+    if re.search(r"\b(?:business|company)\s+type\b", hint): return None, "business-type-not-company"
+    if re.search(r"\b(?:first|given)\s+name\b", hint): return "first_name", "attribute-or-label"
+    if re.search(r"\b(?:last|family|surname)\s+name\b", hint): return "last_name", "attribute-or-label"
+    for role in ("message", "company", "name", "job_title", "address2", "address", "city", "state", "postal_code", "website", "country", "product", "subject", "quantity"):
         if _WORD_PATTERNS[role].search(hint): return role, "attribute-or-label"
     # A textarea is a strong message signal only in a contact/business group that
     # also has a reply address or a contact-name signal. This avoids mapping
@@ -252,24 +278,30 @@ def score_candidate(candidate: dict, page_context: str = "") -> dict:
         if role: roles.add(role)
     # Infer one otherwise-unlabeled plain-text input as the contact name only
     # when the same small group already has strong email + inquiry-message evidence.
-    generic_text = [f for f in classified if f["role"] == "unclassified" and f.get("tag") == "input"
+    generic_text = [f for f in classified if f["role"] == "unclassified" and f.get("classification_source") == "unclassified" and f.get("tag") == "input"
                     and _normalize(f.get("type")) in ("text", "")]
-    if ("email" in roles and "message" in roles and "name" not in roles and len(generic_text) == 1
+    if ("email" in roles and "message" in roles and not roles.intersection({"name", "first_name", "last_name"}) and len(generic_text) == 1
             and int(generic_text[0].get("group_position", 99)) <= 2):
         generic_text[0]["role"] = "name"
         generic_text[0]["classification_source"] = "single-unlabeled-text-field-in-contact-group"
         roles.add("name")
     score = 0
-    for role, points in (("email",25),("message",25),("name",10),("company",10)):
+    has_name_role = bool(roles.intersection({"name", "first_name", "last_name"}))
+    for role, points in (("email",25),("message",25),("company",10)):
         if role in roles: score += points
+    if has_name_role: score += 10
     has_send = bool(candidate.get("submit_label")) or any(_SEND.search(_normalize(b.get("text"))) for b in candidate.get("buttons", []))
     submit_button_enabled = candidate.get("submit_button_enabled", bool(candidate.get("submit_label")))
     submit_button_tag = candidate.get("submit_button_tag", "button" if candidate.get("submit_label") else "")
-    submit_supported = submit_button_tag in ("button", "input")
+    submit_button_type = _normalize(candidate.get("submit_button_type", ""))
+    submit_supported = ((submit_button_tag == "button" and submit_button_type in ("", "submit")) or
+                        (submit_button_tag == "input" and submit_button_type == "submit"))
     if has_send: score += 15
     has_contact_context = bool(_CONTACT_CONTEXT.search(context))
     if has_contact_context: score += 10
-    related = len(roles.intersection({"email","message","name","company","phone"})) >= 2 and len(fields) >= 3
+    related_roles = set(roles)
+    if has_name_role: related_roles.add("name")
+    related = len(related_roles.intersection({"email","message","name","company","phone"})) >= 2 and len(fields) >= 3
     if related: score += 10
     candidate_text = _normalize(candidate.get("context", ""))
     unrelated = bool(_UNRELATED.search(candidate_text))
@@ -417,7 +449,32 @@ class InquiryFormDetector:
 
         # Discovery yields a candidate independently of whether mapping succeeds.
         mapped = best["mapped_fields"]
-        missing = [key for key in ("email","message") if key not in mapped]
+        campaign_name = " ".join(part for part in (campaign.get("first_name", "").strip(), campaign.get("last_name", "").strip()) if part)
+        if not campaign_name:
+            campaign_name = (campaign.get("contact_name") or "").strip()
+        values = {
+            "name": campaign_name, "first_name": (campaign.get("first_name") or "").strip(),
+            "last_name": (campaign.get("last_name") or "").strip(),
+            "company": (campaign.get("company") or "").strip(),
+            "email": (campaign.get("reply_email") or "").strip() if campaign.get("email_verified") else "",
+            "phone": (campaign.get("phone") or "").strip() if campaign.get("phone_verified") else "",
+            "country": (campaign.get("country") or "").strip(), "product": (campaign.get("product") or "").strip(),
+            "subject": f"Inquiry: {campaign.get('product','')}".strip(), "quantity": (campaign.get("moq") or "").strip(),
+            "job_title": (campaign.get("job_title") or "").strip(), "address": (campaign.get("address") or "").strip(),
+            "address2": (campaign.get("address2") or "").strip(),
+            "city": (campaign.get("city") or "").strip(), "state": (campaign.get("region") or campaign.get("state_region") or "").strip(),
+            "postal_code": (campaign.get("postal_code") or "").strip(), "website": (campaign.get("website") or "").strip(),
+        }
+        values["message"] = build_inquiry_message(campaign)
+        missing = [key for key in ("email", "message") if key not in mapped or not values.get(key)]
+        required_unmapped = []
+        for field in best.get("fields", []):
+            label = (" ".join(field.get("labels") or []) or field.get("placeholder") or field.get("aria_label") or field.get("name") or field.get("id") or "(no accessible label)")[:160]
+            role = field.get("role")
+            value = values.get(role, "") if role else ""
+            if field.get("required") and (not role or not value):
+                required_unmapped.append(label)
+        required_unmapped = list(dict.fromkeys(required_unmapped))
         status = ""
         # Validation verifies live locators, interactability, and a supported send control.
         validation_errors = []
@@ -446,19 +503,21 @@ class InquiryFormDetector:
                 "destination_kind":"submit-button-formaction" if best.get("destination_from_button") else "form-action" if best.get("conventional") else "unknown-javascript-or-page-handler",
                 "destination_from_button":best.get("destination_from_button",False),
                 "destination_host":urlparse(urljoin(best["frame_url"], best.get("destination") or best["frame_url"])).hostname or "",
-                "missing_fields":missing, "validation_errors":validation_errors,
+                "missing_fields":missing, "required_unmapped_fields":required_unmapped, "validation_errors":validation_errors,
                 "unclassified_fields":[{"tag":f.get("tag",""),"type":f.get("type",""),
                                         "label":(" ".join(f.get("labels") or []) or f.get("placeholder") or f.get("aria_label") or f.get("name") or f.get("id") or "(no accessible label)")[:160]}
                                        for f in best.get("fields",[]) if f.get("role")=="unclassified"][:20],
                 "submit_label":best.get("submit_label", ""), "submit_button_enabled":best.get("submit_button_enabled",False),
-                "submit_button_tag":best.get("submit_button_tag",""), "submit_supported":best.get("submit_supported",False), "roles":best.get("roles",[]),
+                "submit_button_tag":best.get("submit_button_tag",""), "submit_button_type":best.get("submit_button_type",""),
+                "submit_button_selector":best.get("submit_button_selector",""), "submit_button_index":best.get("submit_button_index",-1),
+                "submit_supported":best.get("submit_supported",False), "roles":best.get("roles",[]),
                 "related_group":best.get("related_group",False), "unrelated_context":best.get("unrelated_context",False)}
         destination = meta["destination_url"]
         destination_safe = _safe_public_url(destination)
         destination_same_origin = _same_origin(destination, best["frame_url"])
         meta["destination_safe_public_http"] = destination_safe
         meta["destination_same_origin"] = destination_same_origin
-        if missing:
+        if missing or required_unmapped:
             status = "FORM_FOUND_FIELD_MAPPING_INCOMPLETE"
         elif validation_errors:
             status = "FORM_FOUND_VALIDATION_FAILED"
@@ -468,21 +527,22 @@ class InquiryFormDetector:
             status = "FORM_FOUND_NEEDS_REVIEW"
         else:
             status = "INQUIRY_FORM_FOUND"
-        # Preparation only stores known campaign values for review; it never fills or submits here.
-        values = {"name":campaign.get("contact_name", ""), "company":campaign.get("company") or "Proxima Group",
-                  "email":campaign.get("reply_email", ""), "phone":campaign.get("phone", ""),
-                  "country":campaign.get("country", ""), "product":campaign.get("product", ""),
-                  "subject":f"Inquiry: {campaign.get('product','')}".strip(), "quantity":campaign.get("moq", "")}
+        # Detection stores campaign-scoped draft values only; browser filling is a separate, reviewed action.
         fields = {role:{"selector":value["selector"],"index":value.get("scope_index",value.get("index",0)),"frame_index":value.get("index",0),"value":values.get(role, ""),
                         "label":(" ".join(value.get("labels") or []) or value.get("placeholder") or value.get("aria_label") or value.get("name") or value.get("id") or role)[:180],
                         "type":value.get("type",""),"tag":value.get("tag",""),"classification_source":value.get("classification_source",""),
-                        "required":value.get("required",False)} for role,value in mapped.items()}
+                        "required":value.get("required",False),
+                        "value_reason":("Campaign email is not marked verified." if role=="email" and not campaign.get("email_verified") else
+                                        "Campaign phone is not marked verified." if role=="phone" and not campaign.get("phone_verified") else
+                                        "No value was provided for this campaign field." if not values.get(role) else "")}
+                       for role,value in mapped.items()}
         if "message" in fields: fields["message"]["value"] = build_inquiry_message(campaign)
         fields["__form__"] = meta
         fields["__diagnostics__"] = diagnostics
         detail_parts = [f"Form candidate score {best['score']}/100 ({best['confidence']} confidence).",
                         f"Classified fields: {', '.join(best.get('roles',[])) or 'none'}."]
-        if missing: detail_parts.append("Unmapped required inquiry roles: " + ", ".join(missing) + ".")
+        if missing: detail_parts.append("Required inquiry values are missing or unverified: " + ", ".join(missing) + ".")
+        if required_unmapped: detail_parts.append("Required supplier fields were not safely mapped or have no verified campaign value: " + "; ".join(required_unmapped[:8]) + ".")
         if meta["unclassified_fields"]:
             detail_parts.append("Unclassified visible fields: " + "; ".join(f"{f['tag']} {f['label']}" for f in meta["unclassified_fields"][:8]) + ".")
         if validation_errors: detail_parts.append("Validation: " + "; ".join(validation_errors) + ".")

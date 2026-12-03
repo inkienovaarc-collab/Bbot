@@ -71,6 +71,16 @@ class _FakePage:
 
 
 class FormDetectorTests(unittest.TestCase):
+    def test_ambiguous_name_company_and_business_type_labels_are_not_misclassified(self):
+        role, source = classify_field({"tag":"input","type":"text","labels":["Name / Company Name"]}, "Contact Us")
+        self.assertIsNone(role)
+        self.assertEqual(source, "ambiguous-name-company-label")
+        role, source = classify_field({"tag":"input","type":"text","labels":["BUSINESS TYPE"]}, "Contact Us")
+        self.assertIsNone(role)
+        self.assertEqual(source, "business-type-not-company")
+        self.assertEqual(classify_field({"tag":"input","labels":["Company Name"]}, "Contact Us")[0], "company")
+        self.assertEqual(classify_field({"tag":"input","labels":["First Name"]}, "Contact Us")[0], "first_name")
+
     def test_unusual_need_label_maps_to_message(self):
         role, source = classify_field({
             "tag": "textarea", "type": "textarea",
@@ -129,6 +139,24 @@ class FormDetectorTests(unittest.TestCase):
         self.assertEqual(result["status"], "FORM_FOUND_FIELD_MAPPING_INCOMPLETE")
         self.assertIn("message", result["fields"]["__form__"]["missing_fields"])
 
+    def test_required_unclassified_select_blocks_readiness(self):
+        url = "https://vendor.example/contact"
+        candidate = contact_candidate(url)
+        candidate["fields"].append({"tag":"select","type":"select","selector":"select[name=service]","index":0,"scope_index":0,
+                                    "labels":["Service of Interest"],"required":True,"enabled":True,"readonly":False,"position":5})
+        frame = _FakeFrame(url, [snapshot_with(candidate)])
+        result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, frame), campaign()))
+        self.assertEqual(result["status"], "FORM_FOUND_FIELD_MAPPING_INCOMPLETE")
+        self.assertIn("Service of Interest", result["fields"]["__form__"]["required_unmapped_fields"])
+
+    def test_unverified_campaign_email_is_never_prepared_into_supplier_field(self):
+        url = "https://vendor.example/contact"
+        campaign_data = campaign(); campaign_data["email_verified"] = False
+        result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, _FakeFrame(url, [snapshot_with(contact_candidate(url))])), campaign_data))
+        self.assertEqual(result["fields"]["email"]["value"], "")
+        self.assertIn("not marked verified", result["fields"]["email"]["value_reason"])
+        self.assertIn("email", result["fields"]["__form__"]["missing_fields"])
+
     def test_unconventional_js_form_is_found_but_destination_unverified(self):
         url = "https://vendor.example/contact"
         candidate = contact_candidate(url)
@@ -140,6 +168,13 @@ class FormDetectorTests(unittest.TestCase):
         result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(page, campaign()))
         self.assertEqual(result["status"], "FORM_FOUND_DESTINATION_UNVERIFIED")
         self.assertIn("unknown-javascript-or-page-handler", result["fields"]["__form__"]["destination_kind"])
+
+    def test_non_submit_button_does_not_count_as_supported_send_control(self):
+        candidate=contact_candidate()
+        candidate["submit_button_type"]="button"
+        result=score_candidate(candidate, "Contact Us")
+        self.assertTrue(result["has_send"])
+        self.assertFalse(result["submit_supported"])
 
     def test_external_form_action_is_discovered_but_not_authorized(self):
         url = "https://vendor.example/contact"
@@ -192,7 +227,7 @@ class FormDetectorTests(unittest.TestCase):
 
 
 def campaign():
-    return {"company":"Proxima Group", "contact_name":"Buyer", "reply_email":"buyer@example.org",
+    return {"company":"Proxima Group", "contact_name":"Buyer", "reply_email":"buyer@example.org", "email_verified":True,
             "product":"industrial hatch", "inquiry_message":"Please share details.", "phone":"", "country":""}
 
 

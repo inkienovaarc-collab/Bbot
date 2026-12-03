@@ -35,7 +35,10 @@ def init_db():
         CREATE TABLE IF NOT EXISTS campaigns (
           id TEXT PRIMARY KEY, name TEXT NOT NULL, product TEXT NOT NULL, specs TEXT DEFAULT '', target_count INTEGER NOT NULL,
           location TEXT DEFAULT '', moq TEXT DEFAULT '', requirements TEXT DEFAULT '', company TEXT NOT NULL,
-          contact_name TEXT NOT NULL, reply_email TEXT NOT NULL, phone TEXT DEFAULT '', country TEXT DEFAULT '',
+          contact_name TEXT NOT NULL DEFAULT '', reply_email TEXT NOT NULL DEFAULT '', phone TEXT DEFAULT '', country TEXT DEFAULT '',
+          first_name TEXT DEFAULT '', last_name TEXT DEFAULT '', job_title TEXT DEFAULT '', address TEXT DEFAULT '', address2 TEXT DEFAULT '',
+          city TEXT DEFAULT '', region TEXT DEFAULT '', postal_code TEXT DEFAULT '', website TEXT DEFAULT '',
+          email_verified INTEGER NOT NULL DEFAULT 0, phone_verified INTEGER NOT NULL DEFAULT 0,
           inquiry_message TEXT NOT NULL, purchasing_info TEXT DEFAULT '', submission_authorized INTEGER NOT NULL DEFAULT 0,
           show_browser INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'CREATED', stage TEXT DEFAULT 'Idle', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           error TEXT DEFAULT ''
@@ -43,7 +46,7 @@ def init_db():
         CREATE TABLE IF NOT EXISTS suppliers (
           id INTEGER PRIMARY KEY AUTOINCREMENT, campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
           name TEXT NOT NULL, profile_url TEXT NOT NULL, contact_now_target_url TEXT DEFAULT '', website_url TEXT DEFAULT '', contact_page_url TEXT DEFAULT '',
-          inquiry_form_url TEXT DEFAULT '', country TEXT DEFAULT '', contact_email TEXT DEFAULT '', contact_details TEXT DEFAULT '{}',
+          inquiry_form_url TEXT DEFAULT '', country TEXT DEFAULT '', contact_email TEXT DEFAULT '', contact_details TEXT DEFAULT '{}', supplier_emails TEXT NOT NULL DEFAULT '[]',
           status TEXT NOT NULL DEFAULT 'DISCOVERED', submission_timestamp TEXT DEFAULT '', submission_confirmation TEXT DEFAULT '',
           error TEXT DEFAULT '', stage TEXT DEFAULT '', form_map TEXT DEFAULT '{}', attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           UNIQUE(campaign_id, profile_url)
@@ -64,19 +67,32 @@ def init_db():
         if "contact_now_target_url" not in columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN contact_now_target_url TEXT NOT NULL DEFAULT ''")
         campaign_columns = {row[1] for row in c.execute("PRAGMA table_info(campaigns)")}
-        if "show_browser" not in campaign_columns:
-            c.execute("ALTER TABLE campaigns ADD COLUMN show_browser INTEGER NOT NULL DEFAULT 0")
+        campaign_additions = {
+            "first_name": "TEXT NOT NULL DEFAULT ''", "last_name": "TEXT NOT NULL DEFAULT ''", "job_title": "TEXT NOT NULL DEFAULT ''",
+            "address": "TEXT NOT NULL DEFAULT ''", "address2": "TEXT NOT NULL DEFAULT ''", "city": "TEXT NOT NULL DEFAULT ''",
+            "region": "TEXT NOT NULL DEFAULT ''", "postal_code": "TEXT NOT NULL DEFAULT ''", "website": "TEXT NOT NULL DEFAULT ''",
+            "email_verified": "INTEGER NOT NULL DEFAULT 0", "phone_verified": "INTEGER NOT NULL DEFAULT 0",
+            "show_browser": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for column, definition in campaign_additions.items():
+            if column not in campaign_columns:
+                c.execute(f"ALTER TABLE campaigns ADD COLUMN {column} {definition}")
+        supplier_columns = {row[1] for row in c.execute("PRAGMA table_info(suppliers)")}
+        if "supplier_emails" not in supplier_columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN supplier_emails TEXT NOT NULL DEFAULT '[]'")
 
 
 def rowdict(row):
     if row is None: return None
     d = dict(row)
-    for field in ("form_map", "contact_details"):
+    for field in ("form_map", "contact_details", "supplier_emails"):
         if field in d:
-            try: d[field] = json.loads(d[field] or "{}")
-            except Exception: d[field] = {}
+            try: d[field] = json.loads(d[field] or ("[]" if field == "supplier_emails" else "{}"))
+            except Exception: d[field] = [] if field == "supplier_emails" else {}
     if "submission_authorized" in d: d["submission_authorized"] = bool(d["submission_authorized"])
     if "show_browser" in d: d["show_browser"] = bool(d["show_browser"])
+    for field in ("email_verified", "phone_verified"):
+        if field in d: d[field] = bool(d[field])
     return d
 
 
@@ -105,8 +121,8 @@ def suppliers(campaign_id: str):
 
 
 def update_supplier(supplier_id: int, **fields: Any):
-    allowed = {"name", "contact_now_target_url", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "contact_details", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts"}
-    fields = {k: (json.dumps(v, ensure_ascii=False) if k in ("form_map", "contact_details") else v) for k, v in fields.items() if k in allowed}
+    allowed = {"name", "contact_now_target_url", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "contact_details", "supplier_emails", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts"}
+    fields = {k: (json.dumps(v, ensure_ascii=False) if k in ("form_map", "contact_details", "supplier_emails") else v) for k, v in fields.items() if k in allowed}
     if not fields: return
     fields["updated_at"] = now()
     sql = ",".join(f"{key}=?" for key in fields)

@@ -4,6 +4,7 @@ import asyncio
 import csv
 import io
 import json
+import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -15,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db
-from .engine import run_campaign, submit_one
+from .engine import close_all_prepared_sessions, prepare_one, run_campaign, submit_one
 
 TASKS: dict[str, asyncio.Task] = {}
 ROOT = Path(__file__).resolve().parent
@@ -30,10 +31,21 @@ class CampaignIn(BaseModel):
     moq: str = Field(default="", max_length=250)
     requirements: str = Field(default="", max_length=1500)
     company: str = Field(default="Proxima Group", min_length=1, max_length=150)
-    contact_name: str = Field(min_length=1, max_length=150)
-    reply_email: str = Field(min_length=3, max_length=250)
-    phone: str = Field(default="", max_length=80)
+    contact_name: str = Field(default="", max_length=150)
+    first_name: str = Field(default="", max_length=100)
+    last_name: str = Field(default="", max_length=100)
+    job_title: str = Field(default="", max_length=150)
+    address: str = Field(default="", max_length=250)
+    address2: str = Field(default="", max_length=250)
+    city: str = Field(default="", max_length=120)
+    region: str = Field(default="", max_length=120)
+    postal_code: str = Field(default="", max_length=40)
     country: str = Field(default="", max_length=100)
+    website: str = Field(default="", max_length=250)
+    reply_email: str = Field(default="", max_length=250)
+    email_verified: bool = False
+    phone: str = Field(default="", max_length=80)
+    phone_verified: bool = False
     inquiry_message: str = Field(min_length=5, max_length=5000)
     purchasing_info: str = Field(default="", max_length=2500)
     submission_authorized: bool = False
@@ -46,7 +58,17 @@ async def lifespan(app: FastAPI):
     # Interrupted runs are paused so they can be resumed from the last committed supplier stage.
     with db.connect() as c:
         c.execute("UPDATE campaigns SET state='PAUSED',stage='Recovered after server restart',updated_at=? WHERE state='RUNNING'", (db.now(),))
-    yield
+        prepared = c.execute("SELECT id,form_map FROM suppliers WHERE status='PREPARED_FOR_REVIEW'").fetchall()
+        for row in prepared:
+            try: metadata = json.loads(row['form_map'] or '{}').get('__form__', {})
+            except Exception: metadata = {}
+            restored = metadata.get('detected_status') or 'INQUIRY_FORM_FOUND'
+            c.execute("UPDATE suppliers SET status=?,stage='Prepared browser session lost after server restart; prepare again before review',updated_at=? WHERE id=?",
+                      (restored, db.now(), row['id']))
+    try:
+        yield
+    finally:
+        await close_all_prepared_sessions()
 
 app = FastAPI(title="Bbot Supplier Outreach", version="1.0.0", docs_url="/api/docs", openapi_url="/api/openapi.json", redoc_url="/api/redoc", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
@@ -64,11 +86,20 @@ def health():
 
 @app.post("/api/campaigns")
 def create_campaign(payload: CampaignIn):
+    if payload.email_verified and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", payload.reply_email):
+        raise HTTPException(422, "A valid email address is required before marking it verified")
+    if payload.phone_verified and not payload.phone.strip():
+        raise HTTPException(422, "Enter a phone number before marking it verified")
     cid = str(uuid.uuid4())
     created = db.now()
+    contact_name = payload.contact_name.strip() or (f"{payload.first_name.strip()} {payload.last_name.strip()}".strip() if payload.first_name.strip() and payload.last_name.strip() else "")
     with db.connect() as c:
-        c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,location,moq,requirements,company,contact_name,reply_email,phone,country,inquiry_message,purchasing_info,submission_authorized,show_browser,state,stage,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,payload.contact_name,payload.reply_email,payload.phone,payload.country,payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
+        c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,location,moq,requirements,company,contact_name,reply_email,phone,country,
+        first_name,last_name,job_title,address,address2,city,region,postal_code,website,email_verified,phone_verified,
+        inquiry_message,purchasing_info,submission_authorized,show_browser,state,stage,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,contact_name,payload.reply_email,payload.phone,payload.country,
+        payload.first_name,payload.last_name,payload.job_title,payload.address,payload.address2,payload.city,payload.region,payload.postal_code,payload.website,int(payload.email_verified),int(payload.phone_verified),
+        payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
     db.log(cid, "Campaign created and persisted", "CREATED")
     return db.campaign(cid)
 
@@ -163,17 +194,27 @@ def authorize(cid: str):
     if not c: raise HTTPException(404,"Campaign not found")
     with db.connect() as conn:
         conn.execute("UPDATE campaigns SET submission_authorized=1,updated_at=? WHERE id=?",(db.now(),cid))
-    db.log(cid,"User explicitly enabled campaign-level authorization; each supplier still requires a separate Submit inquiry action", "AUTHORIZATION", "WARNING")
+    db.log(cid,"User explicitly enabled campaign-level authorization; each supplier still requires visible preparation, review, and a separate Approve and send action", "AUTHORIZATION", "WARNING")
     return {"submission_authorized":True}
 
 
+@app.post("/api/suppliers/{sid}/prepare")
+async def prepare(sid: int):
+    s=db.get_supplier(sid)
+    if not s: raise HTTPException(404,"Supplier not found")
+    try:
+        return await prepare_one(sid)
+    except ValueError as e: raise HTTPException(409,str(e))
+    except Exception as e: raise HTTPException(409,str(e))
+
+
+@app.post("/api/suppliers/{sid}/approve-send")
 @app.post("/api/suppliers/{sid}/submit")
 async def submit(sid: int):
     s=db.get_supplier(sid)
     if not s: raise HTTPException(404,"Supplier not found")
     try:
-        result=await submit_one(sid)
-        return result
+        return await submit_one(sid)
     except PermissionError as e: raise HTTPException(403,str(e))
     except ValueError as e: raise HTTPException(409,str(e))
 
@@ -193,9 +234,10 @@ def events(cid: str, after: int = 0, before: int = 0):
 def export_csv(cid: str):
     if not db.campaign(cid): raise HTTPException(404,"Campaign not found")
     rows=db.suppliers(cid)
-    columns=["id","name","profile_url","contact_now_target_url","website_url","contact_page_url","inquiry_form_url","country","contact_email","contact_details","status","submission_timestamp","submission_confirmation","error","stage"]
+    columns=["id","name","profile_url","contact_now_target_url","website_url","contact_page_url","inquiry_form_url","country","contact_email","contact_details","supplier_emails","status","submission_timestamp","submission_confirmation","error","stage"]
     output=io.StringIO(); writer=csv.DictWriter(output,fieldnames=columns,extrasaction="ignore"); writer.writeheader()
     for row in rows:
         row["contact_details"] = json.dumps(row.get("contact_details") or {}, ensure_ascii=False)
+        row["supplier_emails"] = json.dumps(row.get("supplier_emails") or [], ensure_ascii=False)
         writer.writerow(row)
     return Response(output.getvalue(), media_type="text/csv", headers={"Content-Disposition":f'attachment; filename="bbot-{cid}.csv"'})
