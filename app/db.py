@@ -108,6 +108,28 @@ def campaign(campaign_id: str):
         return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
 
 
+def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
+    """Reset unsent supplier work for a terminal campaign without touching attempted sends."""
+    with connect() as c:
+        campaign_row = c.execute("SELECT state FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+        if campaign_row is None or campaign_row["state"] not in ("COMPLETED", "FAILED", "STOPPED"):
+            return False, 0, 0
+        protected = ("SUBMITTED", "SUBMISSION_UNCONFIRMED", "HUMAN_VERIFICATION_REQUIRED", "SKIPPED")
+        protected_count = c.execute(
+            "SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND (status IN (?,?,?,?) OR COALESCE(submission_timestamp,'')!='')",
+            (campaign_id, *protected),
+        ).fetchone()[0]
+        cursor = c.execute(
+            """UPDATE suppliers SET status='DISCOVERED',stage='Campaign restart queued',error='',attempts=0,
+               contact_now_target_url='',website_url='',contact_page_url='',inquiry_form_url='',country='',contact_email='',
+               contact_details='{}',supplier_emails='[]',form_map='{}',updated_at=?
+               WHERE campaign_id=? AND status NOT IN (?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
+            (now(), campaign_id, *protected),
+        )
+        c.execute("UPDATE campaigns SET state='CREATED',error='',stage='Restart queued',updated_at=? WHERE id=?", (now(), campaign_id))
+        return True, cursor.rowcount, protected_count
+
+
 def delete_campaign(campaign_id: str) -> bool:
     """Delete a non-running campaign and its related rows; running work must stop first."""
     with connect() as c:

@@ -85,7 +85,7 @@ function updateDetailActions(c){
  const signature=JSON.stringify([c.state,c.submission_authorized,c.id]);
  if(signature===actionsSignature)return;
  actionsSignature=signature;
- $('#detailActions').innerHTML=`${c.state==='RUNNING'?'<button class="secondary" id="pause">Ⅱ Pause</button>':c.state==='PAUSED'||c.state==='CREATED'||c.state==='FAILED'||c.state==='STOPPED'?'<button class="primary" id="resume">▶ '+(c.state==='CREATED'?'Start':'Resume')+'</button>':''}${!['STOPPED','COMPLETED'].includes(c.state)?'<button class="secondary" id="stop">■ Stop</button>':''}<a class="secondary" href="/api/campaigns/${encodeURIComponent(c.id)}/export.csv">↓ Export CSV</a>${!c.submission_authorized?'<button class="secondary" id="authorize">Authorize submissions</button>':''}<button type="button" class="secondary copy-button" id="copySupplierReview">Copy supplier review</button><button type="button" class="secondary copy-button" id="copyProcessingLog">Copy processing log</button><button class="danger" id="deleteCampaignDetail">Delete campaign</button>`;
+ $('#detailActions').innerHTML=`${c.state==='RUNNING'?'<button class="secondary" id="pause">Ⅱ Pause</button>':c.state==='PAUSED'||c.state==='CREATED'?'<button class="primary" id="resume">▶ '+(c.state==='CREATED'?'Start':'Resume')+'</button>':''}${['COMPLETED','FAILED','STOPPED'].includes(c.state)?'<button class="primary" id="restartCampaign">↻ Restart campaign</button>':''}${!['STOPPED','COMPLETED'].includes(c.state)?'<button class="secondary" id="stop">■ Stop</button>':''}<a class="secondary" href="/api/campaigns/${encodeURIComponent(c.id)}/export.csv">↓ Export CSV</a>${!c.submission_authorized?'<button class="secondary" id="authorize">Authorize submissions</button>':''}<button type="button" class="secondary copy-button" id="copySupplierReview">Copy supplier review</button><button type="button" class="secondary copy-button" id="copyProcessingLog">Copy processing log</button><button class="danger" id="deleteCampaignDetail">Delete campaign</button>`;
 }
 function syncSupplierRows(c){
  const body=$('#supplierBody');
@@ -151,6 +151,13 @@ function bindDetailViewEvents(){
   if(button.id==='back'){activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns();return}
   if(button.id==='pause'){await doAction('pause');return}
   if(button.id==='resume'){await doAction(currentCampaignData?.state==='CREATED'?'start':'resume');return}
+  if(button.id==='restartCampaign'){
+   const c=currentCampaignData;
+   if(!confirm(`Restart “${c?.name}”? Bbot will run supplier discovery again and reset the unsent supplier records and retry counters. Existing submitted, possibly submitted, skipped, and human-verification-required records will be preserved and not retried. The restart itself will not send inquiries.`))return;
+   button.disabled=true;
+   try{await api(`/api/campaigns/${encodeURIComponent(activeId)}/restart`,{method:'POST'});await refreshDetail()}catch(err){alertMsg(err.message);button.disabled=false}
+   return;
+  }
   if(button.id==='stop'){await doAction('stop');return}
   if(button.id==='authorize'){
    if(!confirm('Authorize external inquiry submission for this campaign? Each supplier will still require separate confirmation.'))return;

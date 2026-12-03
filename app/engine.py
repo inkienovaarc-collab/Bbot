@@ -792,6 +792,12 @@ async def close_all_prepared_sessions():
         await _close_prepared_session(supplier_id)
 
 
+async def close_prepared_sessions_for_campaign(campaign_id: str):
+    for supplier_id, session in list(_PREPARED_SESSIONS.items()):
+        if session.get("campaign_id") == campaign_id:
+            await _close_prepared_session(supplier_id)
+
+
 async def prepare_one(supplier_id: int):
     """Open the supplier inquiry page visibly, fill only mapped verified values, and stop."""
     s = db.get_supplier(supplier_id)

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db
-from .engine import close_all_prepared_sessions, prepare_one, run_campaign, submit_one
+from .engine import close_all_prepared_sessions, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one
 
 TASKS: dict[str, asyncio.Task] = {}
 ROOT = Path(__file__).resolve().parent
@@ -142,6 +142,22 @@ async def start_worker(cid: str):
     if active and not active.done(): return
     db.set_campaign_state(cid,"RUNNING","")
     TASKS[cid]=asyncio.create_task(run_campaign(cid), name=f"bbot-{cid}")
+
+
+@app.post("/api/campaigns/{cid}/restart")
+async def restart(cid: str):
+    c = db.campaign(cid)
+    if not c: raise HTTPException(404, "Campaign not found")
+    active = TASKS.get(cid)
+    if active and not active.done():
+        raise HTTPException(409, "Wait for the current campaign worker to finish before restarting")
+    await close_prepared_sessions_for_campaign(cid)
+    restarted, reset_count, protected_count = db.restart_campaign(cid)
+    if not restarted:
+        raise HTTPException(409, "Only completed, failed, or stopped campaigns can be restarted; pause or stop an active run first")
+    await start_worker(cid)
+    db.log(cid, f"Campaign restarted. Reset {reset_count} unsent supplier record(s); preserved {protected_count} submitted, uncertain, skipped, or verification-required record(s). No inquiries were sent by restart.", "RESTART", "WARNING")
+    return {"state": "RUNNING", "reset_suppliers": reset_count, "preserved_suppliers": protected_count}
 
 
 @app.post("/api/campaigns/{cid}/start")

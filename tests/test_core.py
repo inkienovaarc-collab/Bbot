@@ -230,6 +230,48 @@ Unlabeled marketing copy that must not be treated as contact data."""
         self.assertFalse({item["id"] for item in newest} & {item["id"] for item in older})
         self.assertEqual(len(newest + older), 205)
 
+    def test_restart_campaign_resets_only_unsent_records_and_preserves_attempted_or_gated_suppliers(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET state='COMPLETED' WHERE id='c1'")
+            rows = [
+                ("Retry me", "DISCOVERED", "", 2),
+                ("Already sent", "SUBMITTED", db.now(), 1),
+                ("Uncertain send", "SUBMISSION_UNCONFIRMED", db.now(), 1),
+                ("Needs human verification", "HUMAN_VERIFICATION_REQUIRED", "", 1),
+                ("Skipped", "SKIPPED", "", 1),
+            ]
+            for name, status, timestamp, attempts in rows:
+                c.execute("""INSERT INTO suppliers(campaign_id,name,profile_url,status,submission_timestamp,attempts,
+                          website_url,contact_email,contact_details,supplier_emails,form_map,created_at,updated_at)
+                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                          ("c1", name, f"https://www.made-in-china.com/company-{name.lower().replace(' ','-')}.html", status,
+                           timestamp, attempts, "https://vendor.example", "sales@vendor.example", '{"email":"sales@vendor.example"}',
+                           '[{"email":"sales@vendor.example","source_url":"https://vendor.example"}]', '{"email":{}}', db.now(), db.now()))
+        restarted, reset_count, preserved_count = db.restart_campaign("c1")
+        self.assertTrue(restarted)
+        self.assertEqual((reset_count, preserved_count), (1, 4))
+        campaign = db.campaign("c1")
+        self.assertEqual(campaign["state"], "CREATED")
+        suppliers = {s["name"]:s for s in db.suppliers("c1")}
+        self.assertEqual(suppliers["Retry me"]["status"], "DISCOVERED")
+        self.assertEqual(suppliers["Retry me"]["attempts"], 0)
+        self.assertEqual(suppliers["Retry me"]["website_url"], "")
+        self.assertEqual(suppliers["Retry me"]["supplier_emails"], [])
+        for name in ("Already sent", "Uncertain send", "Needs human verification", "Skipped"):
+            self.assertNotEqual(suppliers[name]["status"], "DISCOVERED")
+        self.assertTrue(suppliers["Already sent"]["submission_timestamp"])
+        self.assertTrue(suppliers["Uncertain send"]["submission_timestamp"])
+        self.assertEqual(suppliers["Already sent"]["status"], "SUBMITTED")
+        self.assertEqual(suppliers["Uncertain send"]["status"], "SUBMISSION_UNCONFIRMED")
+        self.assertEqual(suppliers["Needs human verification"]["status"], "HUMAN_VERIFICATION_REQUIRED")
+        self.assertEqual(suppliers["Skipped"]["status"], "SKIPPED")
+
+    def test_restart_campaign_refuses_non_terminal_state(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET state='RUNNING' WHERE id='c1'")
+        self.assertEqual(db.restart_campaign("c1"), (False, 0, 0))
+        self.assertEqual(db.campaign("c1")["state"], "RUNNING")
+
     def test_delete_campaign_cascades_supplier_and_event_data(self):
         with db.connect() as c:
             c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,created_at,updated_at) VALUES(?,?,?,?,?)",
