@@ -357,27 +357,36 @@ def _is_external_supplier_website(url: str, mic_contact_url: str) -> bool:
     return _safe_public_url(url) and not _is_mic(url) and _host(url) != _host(mic_contact_url)
 
 
+async def _wait_for_external_destination(page, source_url: str, timeout: int = 12000) -> bool:
+    try:
+        await page.wait_for_url(lambda current: _is_external_supplier_website(current, source_url), wait_until="domcontentloaded", timeout=timeout)
+    except PlaywrightTimeout:
+        pass
+    if _is_external_supplier_website(page.url, source_url):
+        try: await page.wait_for_load_state("networkidle", timeout=5000)
+        except PlaywrightTimeout: pass
+        return _is_external_supplier_website(page.url, source_url)
+    return False
+
+
 async def _open_external_supplier_website(page, context, control, website_href: str):
     """Click the exact Showroom-row Website control, then resolve its final external destination."""
     source_url = page.url
     destination = await _click_and_resolve_page(page, context, control)
-    if destination is page and destination.url == source_url:
-        try:
-            await destination.wait_for_url(lambda current: current != source_url, wait_until="domcontentloaded", timeout=12000)
-        except PlaywrightTimeout:
-            pass
-    if _is_external_supplier_website(destination.url, source_url):
+    if await _wait_for_external_destination(destination, source_url):
         return destination
 
-    # Some MIC Website controls use a same-tab redirect endpoint or a click handler that
-    # does not expose the final URL to Playwright's popup watcher. Follow the href from
-    # that exact labeled control in a fresh tab; never substitute the adjacent Showroom URL.
+    # Some Made-in-China Website controls use a redirect.do URL that needs the contact
+    # page as Referer, session cookies, and time for its HTTP/JavaScript redirect chain.
+    # Retry only the href on the exact labeled Website control; never use the adjacent URL.
     href = urljoin(source_url, website_href or "")
     if website_href and _safe_public_url(href) and href.split("#", 1)[0] != source_url.split("#", 1)[0]:
         fallback = await context.new_page()
         try:
-            await _safe_goto(fallback, href)
-            if _is_external_supplier_website(fallback.url, source_url):
+            await fallback.goto(href, wait_until="domcontentloaded", timeout=45000, referer=source_url)
+            try: await fallback.wait_for_load_state("networkidle", timeout=7000)
+            except PlaywrightTimeout: pass
+            if await _wait_for_external_destination(fallback, source_url, timeout=8000):
                 return fallback
         except Exception:
             pass
