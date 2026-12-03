@@ -10,6 +10,8 @@ from pathlib import Path
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
 
 from . import db
+from .form_detector import InquiryFormDetector
+from .form_utils import build_inquiry_message
 
 MIC = "https://www.made-in-china.com/"
 
@@ -106,15 +108,8 @@ def _extract_contact_details(page_text: str) -> dict[str, str]:
 
 
 def _message(c: dict) -> str:
-    custom = (c.get("inquiry_message") or "").strip()
-    body = (f"Hello,\n\n{c.get('company') or 'Proxima Group'} represents a purchasing client interested in {c.get('product')}. Please share your quotation, product details, lead time, and applicable minimum order quantity.\n\n" + custom).strip()
-    details = []
-    if c.get("specs"): details.append(f"Specifications: {c['specs']}")
-    if c.get("moq"): details.append(f"Target MOQ: {c['moq']}")
-    if c.get("purchasing_info"): details.append(c["purchasing_info"])
-    if c.get("requirements"): details.append(f"Supplier requirements to confirm: {c['requirements']}")
-    if details: body += "\n\nPurchasing details:\n" + "\n".join(details)
-    return body
+    """Backward-compatible alias for the shared inquiry-message builder."""
+    return build_inquiry_message(c)
 
 
 async def _safe_goto(page, url: str):
@@ -487,101 +482,6 @@ async def _visible_navigation_summary(page, limit: int = 25) -> str:
     return "; ".join(found)
 
 
-async def _form_map(page, c: dict) -> dict:
-    """Choose a visible, same-domain business form and map only its labeled fields."""
-    await page.wait_for_load_state("domcontentloaded", timeout=12000)
-    try:
-        await page.wait_for_selector("body", state="attached", timeout=5000)
-    except PlaywrightTimeout:
-        return {}
-    await page.evaluate("window.scrollTo(0, Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0))")
-    business_words = ("inquiry", "enquiry", "quote", "quotation", "product", "sales", "procurement", "wholesale", "supplier", "business")
-    unrelated_words = ("career", "recruitment", "job application", "technical support", "customer service", "complaint", "return request")
-    forms = page.locator("form")
-    selected = None
-    selected_selector = ""
-    selected_score = -1
-    for i in range(min(await forms.count(), 50)):
-        form = forms.nth(i)
-        try:
-            if not await form.is_visible(): continue
-            action = await form.get_attribute("action") or page.url
-            action = urljoin(page.url, action)
-            if _host(action) != _host(page.url): continue
-            text = (await form.inner_text(timeout=400)).lower()
-            attrs = " ".join(str(await form.get_attribute(x) or "") for x in ("id", "name", "class", "action")).lower()
-            context = text + " " + attrs
-            if any(w in context for w in unrelated_words) and not any(w in context for w in business_words): continue
-            fields = form.locator("input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select")
-            count = min(await fields.count(), 100)
-            hints=[]
-            for j in range(count):
-                el=fields.nth(j)
-                hints.append(" ".join(str(await el.get_attribute(x) or "") for x in ("name","id","placeholder","aria-label","type")).lower())
-            blob=context+" "+" ".join(hints)
-            score=sum(1 for w in business_words if w in blob)+sum(2 for w in ("message","email","inquiry","enquiry","quote") if w in blob)
-            if any(w in context for w in business_words): score += 3
-            if score > selected_score:
-                ident=await form.get_attribute("id") or ""
-                name=await form.get_attribute("name") or ""
-                if ident: selector=f"form[id={json.dumps(ident)}]"
-                elif name: selector=f"form[name={json.dumps(name)}]"
-                else: selector=f"form:nth-of-type({i+1})"
-                selected,selected_selector,selected_score=form,selector,score
-        except Exception: continue
-    if selected is None: return {}
-    fields = selected.locator("input:not([type=hidden]):not([type=submit]):not([type=button]), textarea, select")
-    found = {}
-    vals = {
-      "name": c.get("contact_name", ""), "company": c.get("company", "Proxima Group"),
-      "email": c.get("reply_email", ""), "phone": c.get("phone", ""), "country": c.get("country", ""),
-      "product": c.get("product", ""), "subject": f"Inquiry: {c.get('product','')}".strip(),
-      "message": _message(c), "quantity": c.get("moq", "")
-    }
-    synonyms = {
-      "name": ("name", "contact person", "full name"), "company": ("company", "organization", "business name"),
-      "email": ("email", "e-mail"), "phone": ("phone", "telephone", "mobile", "tel"),
-      "country": ("country", "nation"), "product": ("product", "item", "interested in"),
-      "subject": ("subject", "topic"), "message": ("message", "inquiry", "enquiry", "comment", "requirement"),
-      "quantity": ("quantity", "qty", "moq", "order volume")
-    }
-    count=min(await fields.count(),100)
-    for i in range(count):
-        el=fields.nth(i)
-        try:
-            if not await el.is_visible(): continue
-            typ=(await el.get_attribute("type") or "text").lower()
-            if typ in ("file","password","checkbox","radio","search","date"): continue
-            ident=await el.get_attribute("id") or ""
-            name=await el.get_attribute("name") or ""
-            placeholder=await el.get_attribute("placeholder") or ""
-            aria=await el.get_attribute("aria-label") or ""
-            label=""
-            if ident:
-                labs=page.locator("label")
-                label=await labs.evaluate_all("(els,id)=>{const x=els.find(e=>e.htmlFor===id);return x?x.innerText:''}", ident)
-            if not label:
-                try: label=await el.locator("xpath=ancestor::label").inner_text(timeout=300)
-                except Exception: pass
-            hint=" ".join((name,ident,placeholder,aria,label,typ)).lower()
-            key=None
-            for group,words in synonyms.items():
-                if group not in found and any(w in hint for w in words): key=group; break
-            if not key: continue
-            tag=await el.evaluate("e=>e.tagName.toLowerCase()")
-            if ident: selector=f"[id={json.dumps(ident)}]"
-            elif name: selector=f"[name={json.dumps(name)}]"
-            else:
-                nth=await el.evaluate("e=>Array.from(e.parentElement.querySelectorAll(e.tagName.toLowerCase())).indexOf(e)+1")
-                selector=f"{tag}:nth-of-type({nth})"
-            found[key]={"selector":selector,"value":vals.get(key,""),"label":(label or placeholder or name or ident)[:120],"type":typ}
-        except Exception: continue
-    if not found: return {}
-    # Keep form identity separate from mapped fields; submission is scoped to this form only.
-    found["__form__"]={"selector":selected_selector,"score":selected_score}
-    return found
-
-
 async def _challenge(page) -> bool:
     try:
         text = (await page.locator("body").inner_text(timeout=2000)).lower()
@@ -671,7 +571,7 @@ async def run_campaign(campaign_id: str):
                 if inserted:
                     db.log(campaign_id, f"Discovered supplier profile link: {row['name']}", "DISCOVERY")
             existing = db.suppliers(campaign_id)
-            retryable_statuses = ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FAILED")
+            retryable_statuses = ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED")
             to_process = []
             for candidate in existing:
                 if candidate["status"] not in retryable_statuses or candidate.get("attempts", 0) >= 2: continue
@@ -696,7 +596,7 @@ async def run_campaign(campaign_id: str):
                     profile_link = await _find_supplier_profile_link(listing_page, supplier)
                     if profile_link is None:
                         raise RuntimeError("Supplier name/profile link could not be re-identified on Supplier List; no Contact Now control will be used")
-                    reset_route = supplier["status"] in ("WEBSITE_NOT_FOUND", "FORM_NOT_FOUND")
+                    reset_route = supplier["status"] in ("WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
                     changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
                     if reset_route:
                         changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", country="")
@@ -777,16 +677,29 @@ async def run_campaign(campaign_id: str):
                     if await _challenge(form_page):
                         db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", website_url=website, contact_page_url=contact_url, inquiry_form_url=contact_form_url, error="Human verification challenge detected on contact page.", stage="Verification required")
                         db.log(campaign_id, "Human verification required on official Contact Us page", "FORM", "WARNING", sid); continue
-                    form_map = await _form_map(form_page, c)
-                    found_form = "message" in form_map and bool(form_map["message"].get("selector"))
+                    detection = await InquiryFormDetector().detect(form_page, c)
+                    form_map = detection["fields"]
+                    detection_status = detection["status"]
+                    diag = detection.get("diagnostics", {})
+                    diag_summary = json.dumps(diag, ensure_ascii=False, separators=(",", ":"))
+                    candidate = (form_map.get("__form__") or {}).get("score") is not None
+                    stage_by_status = {
+                        "INQUIRY_FORM_FOUND": "Official inquiry form found and validated for human review",
+                        "FORM_FOUND_FIELD_MAPPING_INCOMPLETE": "Form found; required field mapping incomplete",
+                        "FORM_FOUND_NEEDS_REVIEW": "Form candidate found; confidence requires review",
+                        "FORM_FOUND_VALIDATION_FAILED": "Form candidate found; browser validation failed",
+                        "FORM_FOUND_DESTINATION_UNVERIFIED": "Form found; submission destination requires review",
+                        "FORM_INACCESSIBLE": "Potential embedded form is inaccessible",
+                        "FORM_NOT_FOUND": "No likely official inquiry form found",
+                    }
                     db.update_supplier(sid, website_url=website, contact_page_url=contact_url, inquiry_form_url=contact_form_url,
-                                       form_map=form_map, status="INQUIRY_FORM_FOUND" if found_form else "FORM_NOT_FOUND",
-                                       stage="Official inquiry form prepared for review" if found_form else "No suitable official inquiry form found")
-                    if found_form:
+                                       form_map=form_map, status=detection_status, stage=stage_by_status.get(detection_status, detection_status),
+                                       error=detection["summary"][:600])
+                    level = "INFO" if candidate else "WARNING"
+                    db.log(campaign_id, f"Form detector status={detection_status}; {detection['summary']} Diagnostics: {diag_summary}",
+                           "FORM", level, sid)
+                    if candidate:
                         await _save_screenshot(form_page, f"data/{campaign_id}-supplier-{sid}-inquiry-form.png", campaign_id, "FORM", sid)
-                        db.log(campaign_id, f"Official Contact Us form detected and mapped ({len([k for k in form_map if not k.startswith('__')])} fields). No inquiry was submitted.", "FORM", supplier_id=sid)
-                    else:
-                        db.log(campaign_id, "No suitable business inquiry form detected on official Contact Us page; no form was submitted", "FORM", "WARNING", sid)
                 except Exception as e:
                     current = db.get_supplier(sid)
                     if current and current["status"] not in ("HUMAN_VERIFICATION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "SKIPPED"):
@@ -841,19 +754,50 @@ async def submit_one(supplier_id: int):
                 await browser.close(); return db.get_supplier(supplier_id)
             fields = s["form_map"]
             form_meta = fields.get("__form__", {})
-            form_selector = form_meta.get("selector")
+            if form_meta.get("conventional") is False:
+                raise RuntimeError("This detected form has no conventional form wrapper; its JavaScript submission destination requires separate review")
+            form_selector = form_meta.get("form_selector") or form_meta.get("selector")
             if not form_selector:
                 raise RuntimeError("Saved record has no scoped business inquiry form; no data was entered")
-            form = page.locator(form_selector).first
+            expected_frame_url = form_meta.get("frame_url") or page.url
+            expected_frame_name = form_meta.get("frame_name") or ""
+            frame = next((candidate for candidate in page.frames if candidate.url == expected_frame_url and
+                          (not expected_frame_name or candidate.name == expected_frame_name)), None)
+            if frame is None and expected_frame_name:
+                frame = next((candidate for candidate in page.frames if candidate.name == expected_frame_name and
+                              _same_supplier_site(candidate.url, _host(s["website_url"]))), None)
+            if frame is None:
+                expected_parts = urlparse(expected_frame_url)
+                frame = next((candidate for candidate in page.frames if candidate != page.main_frame and
+                              _same_supplier_site(candidate.url, _host(s["website_url"])) and
+                              urlparse(candidate.url).scheme == expected_parts.scheme and
+                              urlparse(candidate.url).path == expected_parts.path), None)
+            if frame is None and _same_supplier_site(expected_frame_url, _host(s["website_url"])):
+                frame = page.main_frame
+            if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
+                raise RuntimeError("The saved inquiry form frame is unavailable or no longer on the verified supplier site")
+            if form_meta.get("destination_safe_public_http") is False or form_meta.get("destination_same_origin") is False:
+                raise RuntimeError("The saved form submission destination is not verified as same-origin; submission was not attempted")
+            form_index = int(form_meta.get("form_index", 0))
+            form = frame.locator(form_selector).nth(form_index) if form_selector == "form" else frame.locator(form_selector).first
             if not await form.count() or not await form.is_visible():
                 raise RuntimeError("The previously inspected inquiry form is no longer present")
             if _host(page.url) != _host(s["website_url"]):
                 raise RuntimeError("Supplier site redirected to a different domain; submission stopped for review")
+            live_action = await form.get_attribute("action") or frame.url
+            live_destination = urljoin(frame.url, live_action)
+            if ((not _safe_public_url(live_destination) or _host(live_destination) != _host(s["website_url"]))
+                    and not form_meta.get("destination_from_button")):
+                raise RuntimeError("The live form action is external or unsafe; submission was not attempted")
+            saved_destination = form_meta.get("destination_url") or ""
+            if (saved_destination and not form_meta.get("destination_from_button") and
+                    urlparse(live_destination)._replace(fragment="").geturl() != urlparse(saved_destination)._replace(fragment="").geturl()):
+                raise RuntimeError("The form action changed since detection; submission stopped for destination review")
             mapped_fields = {k:v for k,v in fields.items() if not k.startswith("__")}
             for field, info in mapped_fields.items():
                 selector, value = info.get("selector"), info.get("value", "")
                 if not selector or value is None or value == "": continue
-                locator = form.locator(selector).first
+                locator = form.locator(selector).nth(int(info.get("index", 0)))
                 if not await locator.count() or not await locator.is_visible(): continue
                 try:
                     if info.get("type") == "select": await locator.select_option(label=value, timeout=2500)
@@ -864,23 +808,37 @@ async def submit_one(supplier_id: int):
                 await browser.close(); return db.get_supplier(supplier_id)
             # Verify the message value was filled before making the one irreversible external action.
             msg = mapped_fields.get("message", {})
-            if not msg.get("selector") or await form.locator(msg["selector"]).first.input_value() != msg.get("value", ""):
+            msg_locator = form.locator(msg["selector"]).nth(int(msg.get("index", 0))) if msg.get("selector") else None
+            try:
+                live_message = await msg_locator.input_value() if msg_locator and msg.get("tag") in ("input", "textarea", "select") else await msg_locator.inner_text() if msg_locator else ""
+            except Exception:
+                live_message = ""
+            if not msg.get("selector") or live_message != msg.get("value", ""):
                 raise RuntimeError("Inquiry message could not be verified in the live form; submission was not attempted")
             invalid = form.locator(":invalid")
             if await invalid.count():
                 raise RuntimeError(f"The form has {await invalid.count()} invalid or required fields after preparation; submission was not attempted")
             before_text = (await page.locator("body").inner_text(timeout=3000)).lower()
-            buttons = form.locator("button[type=submit],input[type=submit],button")
+            buttons = form.locator("button[type=submit],input[type=submit],input[type=button],button")
             submit = None
             for i in range(min(await buttons.count(), 100)):
                 b = buttons.nth(i)
                 try:
                     if not await b.is_visible(): continue
-                    text = ((await b.inner_text(timeout=200)) + " " + (await b.get_attribute("value") or "")).lower()
+                    text = (((await b.inner_text(timeout=200)) if await b.evaluate("e=>e.tagName.toLowerCase()==='button'") else "") + " " + (await b.get_attribute("value") or "") + " " + (await b.get_attribute("aria-label") or "")).lower()
                     if any(w in text for w in ("send", "submit", "inquiry", "enquiry", "request quote", "get quote", "get free quote", "free quote", "quote")):
                         submit = b; break
                 except Exception: continue
             if submit is None: raise RuntimeError("No business inquiry submit button found; form was not submitted")
+            button_action = await submit.get_attribute("formaction") or ""
+            if form_meta.get("destination_from_button") and not button_action:
+                raise RuntimeError("The previously detected submit-specific destination is no longer present; submission was not attempted")
+            if button_action:
+                button_destination = urljoin(frame.url, button_action)
+                if not _safe_public_url(button_destination) or _host(button_destination) != _host(s["website_url"]):
+                    raise RuntimeError("The submit control overrides the form with an external or unsafe destination; submission was not attempted")
+                if saved_destination and urlparse(button_destination)._replace(fragment="").geturl() != urlparse(saved_destination)._replace(fragment="").geturl():
+                    raise RuntimeError("The submit destination differs from the reviewed form destination; submission was not attempted")
             if "email" not in mapped_fields or not mapped_fields["email"].get("value"):
                 raise RuntimeError("The prepared form has no mapped reply-email field; submission was not attempted")
             # Persist intent immediately before the one irreversible click. Never auto-retry after this point.
