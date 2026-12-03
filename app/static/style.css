@@ -6,3 +6,5 @@
 .panel-tools{display:flex;align-items:center;gap:10px}.copy-button{padding:7px 10px;font-size:10px;white-space:nowrap}@media(max-width:650px){.panel-tools{gap:6px;flex-wrap:wrap;justify-content:flex-end}.copy-button{padding:6px 8px}}
 
 .detail-actions .copy-button{background:#e2f0e7;color:#14583e;border:1px solid #b8d4c2}.detail-actions .copy-button:hover{background:#d3e9db}.detail-actions .copy-button:disabled{opacity:.55;cursor:wait}
+
+.form-error{grid-column:span 2;padding:10px 12px;border:1px solid #efc5c0;border-radius:5px;background:#fff1ef;color:#922f28;font-size:12px;line-height:1.5}.field-hint{font-size:10px;color:#7a857d;font-weight:400}.form-grid [aria-invalid="true"]{border-color:#b84238;box-shadow:0 0 0 2px #b8423820}

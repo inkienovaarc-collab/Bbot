@@ -3,8 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from app import db
-from app.main import events
+from app.main import CampaignIn, events
 from app.engine import _contact_link_score, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, submit_one
 
 
@@ -103,6 +105,17 @@ Unlabeled marketing copy that must not be treated as contact data."""
         self.assertEqual(details["fax"], "+86 532 555 0101")
         self.assertEqual(details["address"], "Building 4, Qingdao, China")
         self.assertNotIn("marketing", " ".join(details.values()).lower())
+
+    def test_campaign_payload_rejects_four_character_message_and_accepts_five(self):
+        payload = {"name": "Test", "product": "valves", "target_count": 1, "contact_name": "Buyer",
+                   "reply_email": "buyer@example.org", "inquiry_message": "Test"}
+        with self.assertRaises(ValidationError) as caught:
+            CampaignIn(**payload)
+        errors = caught.exception.errors()
+        self.assertEqual(errors[0]["loc"], ("inquiry_message",))
+        self.assertEqual(errors[0]["ctx"]["min_length"], 5)
+        payload["inquiry_message"] = "Test."
+        self.assertEqual(CampaignIn(**payload).inquiry_message, "Test.")
 
     def test_inquiry_message_preserves_user_text_and_only_user_details(self):
         c = db.campaign("c1")
