@@ -4,7 +4,7 @@ import asyncio
 import ipaddress
 import json
 import re
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from pathlib import Path
 
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
@@ -56,7 +56,11 @@ def _profile_key(url: str) -> str:
     """Normalize a profile URL for re-identification, ignoring tracking query strings."""
     try:
         parsed = urlparse(url)
-        return f"{_host(url)}{re.sub(r'/+', '/', parsed.path or '/').rstrip('/') or '/'}".casefold()
+        host = _host(url)
+        path = re.sub(r'/+', '/', parsed.path or '/').rstrip('/') or '/'
+        # A storefront's Contact Us tab and homepage are the same supplier identity.
+        if host.endswith('.made-in-china.com') and host != 'made-in-china.com' and path.casefold() == '/contact-info.html': path = '/'
+        return f"{host}{path}".casefold()
     except Exception:
         return ""
 
@@ -207,32 +211,64 @@ def _supplier_name_from_link_text(text: str, aria: str = "") -> str:
     return name
 
 
+def _listing_supplier_name(name: str, card: dict) -> bool:
+    """Accept only the company-name link belonging to one visible supplier result card."""
+    name = _supplier_name_from_link_text(name)
+    if not name or not card.get("supplier_card") or card.get("sponsored") or card.get("product_link"):
+        return False
+    if name.casefold() in {"home", "products", "product", "company profile", "supplier profile", "website", "details", "more", "view more", "showroom", "about us", "supplier list"}:
+        return False
+    first = re.sub(r"\s+", " ", card.get("first_line", "")).strip().casefold()
+    n = name.casefold()
+    return bool(card.get("name_heading") or first == n or first.startswith(n + " "))
+
+
+_SUPPLIER_CARD_INFO = r"""a => {
+  const visible = e => !!e && !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  if (!visible(a)) return null;
+  let card = a.parentElement;
+  while (card && card !== document.body) {
+    const text = card.innerText || '';
+    const bt = (text.match(/business\s*type\s*[:：]/ig) || []).length;
+    const mp = (text.match(/main\s*products?\s*[:：]/ig) || []).length;
+    if (bt && mp) {
+      // A wrapper containing multiple supplier cards is not itself a supplier card.
+      if (bt !== 1 || mp !== 1 || text.length > 12000) return null;
+      const lines = text.split(/\n/).map(x => x.trim()).filter(Boolean);
+      const attrs = [card.className, card.id, card.getAttribute('aria-label')].join(' ');
+      let node = a, product = false, nameHeading = false;
+      while (node && node !== card) {
+        const hint = [node.className, node.id, node.getAttribute('data-testid')].join(' ').toLowerCase();
+        if (/(product[-_ ]?(item|list|name|image|card)|goods[-_ ]?(item|list|name)|sku[-_ ]|gallery)/i.test(hint)) product = true;
+        if (/(company|supplier)[-_ ]?(name|title)/i.test(hint)) nameHeading = true;
+        node = node.parentElement;
+      }
+      return {supplier_card:true, first_line:lines[0] || '', name_heading:nameHeading, product_link:product,
+              sponsored:/\b(sponsored|advertisement|promoted)\b/i.test(text + ' ' + attrs)};
+    }
+    card = card.parentElement;
+  }
+  return null;
+}"""
+
+
 async def _supplier_result_rows(page) -> list[dict]:
-    """Find supplier-name links on Supplier List; Contact Now controls are deliberately ignored."""
+    """Extract only supplier-name links inside individual Supplier List result cards."""
     anchors = page.locator("a[href]")
     rows, seen = [], set()
-    for i in range(min(await anchors.count(), 1500)):
+    for i in range(await anchors.count()):
         anchor = anchors.nth(i)
         try:
             if not await anchor.is_visible(): continue
             href = urljoin(page.url, await anchor.get_attribute("href") or "")
-            if not _profile_url(href): continue
-            visible_name = (await anchor.inner_text(timeout=250)).strip()
-            aria_name = await anchor.get_attribute("aria-label") or ""
-            name = _supplier_name_from_link_text(visible_name, aria_name)
-            if not name: continue
-            ancestor = anchor
-            sponsored = False
-            for _ in range(5):
-                ancestor = ancestor.locator("xpath=..")
-                card_text = re.sub(r"\s+", " ", (await ancestor.inner_text(timeout=250)).strip()).lower()
-                card_meta = " ".join((await ancestor.get_attribute("class") or "", await ancestor.get_attribute("aria-label") or "")).lower()
-                if re.search(r"\b(sponsored|advertisement|promoted)\b", card_text + " " + card_meta):
-                    sponsored = True
-                    break
-            if sponsored: continue
-            parsed_profile = urlparse(href)
-            profile_url = parsed_profile._replace(query="", fragment="").geturl().rstrip("/")
+            if not _safe_public_url(href) or not _profile_url(href): continue
+            # Supplier listing names point to profiles, not their product/contact tabs.
+            parsed = urlparse(href)
+            if parsed.path.lower().rstrip('/').endswith('contact-info.html'): continue
+            name = _supplier_name_from_link_text((await anchor.inner_text(timeout=500)).strip(), await anchor.get_attribute("aria-label") or "")
+            card = await anchor.evaluate(_SUPPLIER_CARD_INFO)
+            if not card or not _listing_supplier_name(name, card): continue
+            profile_url = parsed._replace(query="", fragment="").geturl().rstrip("/")
             key = _profile_key(profile_url)
             if key not in seen:
                 seen.add(key)
@@ -248,6 +284,158 @@ async def _find_supplier_profile_link(page, supplier: dict):
     row = next((r for r in await _supplier_result_rows(page) if _profile_key(r["profile_url"]) == wanted), None)
     if row is None: return None
     return page.locator("a[href]").nth(row["profile_link_index"])
+
+
+_PAGINATION_INFO = r"""e => {
+  let node = e, disabled = false, pagination = false;
+  while (node && node !== document.body) {
+    const hint = [node.className, node.id, node.getAttribute('aria-label'), node.getAttribute('role')].join(' ');
+    const tokens = hint.split(/\s+/);
+    if (/pagination|paginator|pager/i.test(hint) || tokens.some(t => /^(?:(?:m|ui|c|search)[-_])?pages?$/i.test(t) || /^pages?[-_](?:list|nav|wrap|bar|numbers?|control|container)$/i.test(t))) pagination = true;
+    if (node.disabled || node.getAttribute('aria-disabled') === 'true' || /(?:^|\s)(disabled|is-disabled)(?:\s|$)/i.test(String(node.className || ''))) disabled = true;
+    node = node.parentElement;
+  }
+  return {pagination, disabled};
+}"""
+
+
+def _same_supplier_results_route(target: str, first_url: str) -> bool:
+    """Pagination may change the page number, but not the search destination or keyword."""
+    if not _safe_public_url(target) or not _is_mic(target): return False
+    try:
+        a, b = urlparse(target), urlparse(first_url)
+        if (a.scheme.lower(), (a.hostname or '').lower(), a.port, a.path.rstrip('/')) != (b.scheme.lower(), (b.hostname or '').lower(), b.port, b.path.rstrip('/')): return False
+        old = {k.casefold():v for k,v in parse_qs(b.query).items()}
+        new = {k.casefold():v for k,v in parse_qs(a.query).items()}
+        return all(new.get(k) == old[k] for k in ('word', 'keyword', 'searchword', 'searchkey') if k in old)
+    except Exception: return False
+
+
+async def _next_supplier_control(page, first_url: str):
+    candidates = page.locator("a,button,[role='button']")
+    for i in range(await candidates.count()):
+        item = candidates.nth(i)
+        try:
+            if not await item.is_visible(): continue
+            text = re.sub(r"\s+", " ", (await item.inner_text(timeout=500) or '').strip())
+            aria = (await item.get_attribute('aria-label') or '').strip()
+            rel = (await item.get_attribute('rel') or '').strip().lower()
+            if not (re.fullmatch(r"next(?:\s+page)?\s*[→›»>]*", text, re.I) or re.fullmatch(r"next(?:\s+page)?", aria, re.I) or rel == 'next'):
+                continue
+            info = await item.evaluate(_PAGINATION_INFO)
+            if not info.get('pagination') and rel != 'next': continue
+            if info.get('disabled') or not await item.is_enabled(): continue
+            href = await item.get_attribute('href') or ''
+            if href and not _same_supplier_results_route(urljoin(page.url, href), first_url):
+                raise RuntimeError("Supplier pagination points outside the original supplier search; stopped safely")
+            return item
+        except RuntimeError:
+            raise
+        except Exception:
+            continue
+    return None
+
+
+def _listing_signature(rows: list[dict]) -> tuple:
+    return tuple(sorted(_profile_key(row['profile_url']) for row in rows))
+
+
+async def _advance_supplier_page(page, first_url: str) -> bool:
+    """Click a verified Next control once and require the displayed supplier cards to change."""
+    before = _listing_signature(await _supplier_result_rows(page))
+    before_url = page.url
+    next_button = await _next_supplier_control(page, first_url)
+    if next_button is None: return False
+    await next_button.click(timeout=10000)
+    try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
+    except PlaywrightTimeout: pass
+    deadline = asyncio.get_running_loop().time() + 20
+    while asyncio.get_running_loop().time() < deadline:
+        await page.wait_for_timeout(400)
+        if not _same_supplier_results_route(page.url, first_url):
+            raise RuntimeError("Supplier pagination left the original search; stopped safely")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during supplier pagination; stopped without bypassing it")
+        try: after = _listing_signature(await _supplier_result_rows(page))
+        except Exception: continue  # Navigation may temporarily replace the document.
+        if (after and after != before) or (page.url != before_url and not after): return True
+    raise RuntimeError("Supplier pagination did not produce a different identifiable result page; stopped to avoid a loop")
+
+
+async def _discovery_can_continue(campaign_id: str) -> bool:
+    campaign = db.campaign(campaign_id)
+    while campaign and campaign['state'] == 'PAUSED':
+        await asyncio.sleep(1)
+        campaign = db.campaign(campaign_id)
+    return bool(campaign and campaign['state'] != 'STOPPED')
+
+
+async def _collect_supplier_pages(page, campaign_id: str, first_url: str) -> dict | None:
+    """Collect all visible pages, preserving existing records and deduplicating profiles."""
+    existing = {_profile_key(s['profile_url']):s for s in db.suppliers(campaign_id)}
+    page_for_profile, seen_pages = {}, set()
+    index = 0
+    while True:
+        if not await _discovery_can_continue(campaign_id): return None
+        if not _same_supplier_results_route(page.url, first_url):
+            raise RuntimeError("Supplier discovery left the original search; stopped safely")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during supplier discovery; stopped without bypassing it")
+        rows = await _supplier_result_rows(page)
+        signature = _listing_signature(rows)
+        if signature in seen_pages:
+            raise RuntimeError("Repeated supplier page or unrecognizable results detected; stopped pagination to avoid a loop")
+        seen_pages.add(signature)
+        inserted = 0
+        for row in rows:
+            key = _profile_key(row['profile_url'])
+            if key in page_for_profile: continue
+            page_for_profile[key] = index
+            if key in existing: continue
+            with db.connect() as conn:
+                cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                    (campaign_id, row['name'], row['profile_url'], 'DISCOVERED', 'Supplier name/profile link discovered', db.now(), db.now()))
+                inserted += cur.rowcount
+            existing[key] = row
+        db.log(campaign_id, f"Supplier results page {index+1}: {len(rows)} verified supplier listing(s), {inserted} new; ads and unrelated links ignored.", "DISCOVERY")
+        if not await _discovery_can_continue(campaign_id): return None
+        if not await _advance_supplier_page(page, first_url):
+            db.log(campaign_id, "No supported enabled Next control was found; supplier-page discovery ended. If more pages are visible, the site layout may need updating.", "DISCOVERY")
+            break
+        index += 1
+    if not page_for_profile:
+        db.log(campaign_id, "No verifiable supplier listing cards were found. The site layout may have changed; no unrelated links were added.", "DISCOVERY", "WARNING")
+    return page_for_profile
+
+
+async def _navigate_to_supplier_page(page, first_url: str, index: int):
+    """Restore the search and replay pagination for suppliers discovered on later pages."""
+    await _safe_goto(page, first_url)
+    if await _challenge(page): raise RuntimeError("Human verification appeared while returning to supplier results")
+    for _ in range(index):
+        if not await _advance_supplier_page(page, first_url):
+            raise RuntimeError("The original supplier results page can no longer be reached")
+
+
+_RETRYABLE_SUPPLIER_STATUSES = {"DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED"}
+_PROTECTED_SUPPLIER_STATUSES = {"PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED", "SUBMISSION_UNCONFIRMED", "SUBMITTED", "SKIPPED"}
+
+
+def _choose_supplier_work(existing: list[dict], page_for_profile: dict) -> tuple[list[dict], int]:
+    """Select only reverified unique suppliers, never retrying any protected identity."""
+    protected = {_profile_key(s["profile_url"]) for s in existing if s.get("submission_timestamp") or s["status"] in _PROTECTED_SUPPLIER_STATUSES}
+    selected, selected_keys = [], set()
+    for s in existing:
+        key = _profile_key(s["profile_url"])
+        if key not in page_for_profile or key in protected or key in selected_keys: continue
+        if s["status"] not in _RETRYABLE_SUPPLIER_STATUSES or s.get("attempts", 0) >= 2: continue
+        if not _safe_public_url(s["profile_url"]) or not _profile_url(s["profile_url"]): continue
+        selected.append(s)
+        selected_keys.add(key)
+    selected.sort(key=lambda s: page_for_profile[_profile_key(s["profile_url"])])
+    finished = {_profile_key(s["profile_url"]) for s in existing
+                if s["status"] not in ("DISCOVERED", "PROFILE_OPENED")
+                and _profile_key(s["profile_url"]) not in selected_keys
+                and (_profile_key(s["profile_url"]) in page_for_profile or s.get("submission_timestamp"))}
+    return selected, len(finished)
 
 
 async def _click_and_resolve_page(page, context, locator):
@@ -617,49 +805,38 @@ async def run_campaign(campaign_id: str):
                 raise RuntimeError("Search completed, but the Supplier List tab was not found; no product advertisements were processed")
             try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
             except PlaywrightTimeout: pass
-            results_url = page.url
+            first_results_url = page.url
             await _save_screenshot(page, f"data/{campaign_id}-supplier-results.png", campaign_id, "DISCOVERY")
-            discovered_rows = await _supplier_result_rows(page)
-            db.log(campaign_id, f"Supplier List inspected: {len(discovered_rows)} visible supplier-name profile links found; Contact Now controls were ignored", "DISCOVERY")
-            if not discovered_rows:
-                db.log(campaign_id, "No visible supplier-name profile links were identified on Supplier List; no Contact Now buttons were used", "DISCOVERY", "WARNING")
-            existing_suppliers = db.suppliers(campaign_id)
-            existing_by_profile = {_profile_key(s["profile_url"]): s for s in existing_suppliers}
-            for row in discovered_rows[:max(c["target_count"] * 4, c["target_count"])]:
-                profile_key = _profile_key(row["profile_url"])
-                if profile_key in existing_by_profile: continue
-                with db.connect() as conn:
-                    cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                        (campaign_id, row["name"], row["profile_url"], "DISCOVERED", "Supplier name/profile link discovered", db.now(), db.now()))
-                    inserted = cur.rowcount
-                if inserted:
-                    db.log(campaign_id, f"Discovered supplier profile link: {row['name']}", "DISCOVERY")
+            page_for_profile = await _collect_supplier_pages(page, campaign_id, first_results_url)
+            if page_for_profile is None:
+                await context.close(); await browser.close()
+                return
             existing = db.suppliers(campaign_id)
-            retryable_statuses = ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED")
-            to_process = []
-            for candidate in existing:
-                if candidate["status"] not in retryable_statuses or candidate.get("attempts", 0) >= 2 or candidate.get("submission_timestamp"): continue
-                if not _safe_public_url(candidate["profile_url"]) or not _profile_url(candidate["profile_url"]):
-                    db.update_supplier(candidate["id"], status="SKIPPED", error="Stored result URL is not a valid Made-in-China supplier profile; no Contact Now link was used", stage="Invalid supplier profile URL")
-                    db.log(campaign_id, f"Skipped {candidate['name']}: result URL is not a supplier profile ({candidate['profile_url']})", "DISCOVERY", "WARNING", candidate["id"])
-                    continue
-                to_process.append(candidate)
-            pending_supplier_ids = {s["id"] for s in to_process}
+            # Only process records re-verified as genuine supplier listings during this run.
+            # Previously stored records are preserved, but unmatched legacy rows are not acted on.
+            verified_ids = {s["id"] for s in existing if _profile_key(s["profile_url"]) in page_for_profile}
+            old_unverified = sum(1 for s in existing if s["id"] not in verified_ids)
+            if old_unverified:
+                db.log(campaign_id, f"{old_unverified} older record(s) were not re-identified on the current Supplier List; preserved without processing.", "DISCOVERY", "WARNING")
+            to_process, finished_count = _choose_supplier_work(existing, page_for_profile)
             listing_page = page
             for supplier in to_process:
                 c = db.campaign(campaign_id)
                 while c and c["state"] == "PAUSED":
                     await asyncio.sleep(1); c = db.campaign(campaign_id)
                 if not c or c["state"] == "STOPPED": break
-                finished = [s for s in db.suppliers(campaign_id) if s["status"] not in ("DISCOVERED", "PROFILE_OPENED") and s["id"] not in pending_supplier_ids]
-                if len(finished) >= c["target_count"]: break
+                if finished_count >= c["target_count"]: break
                 sid = supplier["id"]
+                results_url = listing_page.url
                 try:
-                    if listing_page.url != results_url:
-                        await _safe_goto(listing_page, results_url)
-                    profile_link = await _find_supplier_profile_link(listing_page, supplier)
+                    profile_link = await _find_supplier_profile_link(listing_page, supplier) if _same_supplier_results_route(listing_page.url, first_results_url) else None
                     if profile_link is None:
-                        raise RuntimeError("Supplier name/profile link could not be re-identified on Supplier List; no Contact Now control will be used")
+                        await _navigate_to_supplier_page(listing_page, first_results_url, page_for_profile[_profile_key(supplier["profile_url"])])
+                        profile_link = await _find_supplier_profile_link(listing_page, supplier)
+                    if profile_link is None:
+                        raise RuntimeError("Supplier name/profile link could not be re-identified on its Supplier List page; no Contact Now control will be used")
+                    if not await _discovery_can_continue(campaign_id): break
+                    results_url = listing_page.url
                     reset_route = supplier["status"] in ("WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
                     changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
                     if reset_route:
@@ -783,8 +960,10 @@ async def run_campaign(campaign_id: str):
                         db.update_supplier(sid, status="FAILED", error=str(e)[:600], stage="Processing failed")
                     db.log(campaign_id, f"Supplier processing error: {e}", "ERROR", "ERROR", sid)
                 finally:
-                    if db.get_supplier(sid): db.update_supplier(sid, processed_at=db.now())
-                    pending_supplier_ids.discard(sid)
+                    current = db.get_supplier(sid)
+                    if current:
+                        db.update_supplier(sid, processed_at=db.now())
+                        if current["status"] not in ("DISCOVERED", "PROFILE_OPENED"): finished_count += 1
                     # Keep the Supplier List visible for the next supplier, closing only auxiliary pages.
                     for extra_page in list(context.pages):
                         if extra_page is not listing_page:

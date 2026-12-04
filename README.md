@@ -29,7 +29,9 @@ Open `http://localhost:8000` (or the hosted live-preview URL). The service expos
 
 ## Supplier interaction sequence
 
-Bbot searches Made-in-China, follows supplier profile → Contact Us → Showroom Website → the supplier's same-site contact page, and inspects its form. It never uses the marketplace Contact Now button. Heuristic identification can fail or require human help.
+Bbot searches the Made-in-China Supplier List and follows its pagination until no supported enabled Next control is found. It collects company-name links from individual supplier result cards, excludes sponsored and unrelated/product links, and deduplicates profiles. The supplier target has no fixed application maximum: Bbot discovers across pages but processes at most the campaign target. Site layout changes or verification challenges can prevent or interrupt discovery; Bbot stops rather than inventing results. Previously saved records are preserved, but older records not re-identified in the current search are not processed automatically. Discovery can take considerable time for large result sets.
+
+For selected suppliers, Bbot follows supplier profile → Contact Us → Showroom Website → the supplier's same-site contact page and inspects its form. It never uses the marketplace Contact Now button. Heuristic identification can fail or require human help.
 
 1. Create a campaign with your company details, verified reply email, supplier target, and inquiry message. Mark the email verified only if it is correct and owned by you.
 2. To permit automatic inquiries, explicitly check **Authorize automatic external inquiries**. For an older campaign, stop it and use **Enable automatic sends**. Earlier manual-send permission is not reused for automation. With automatic authorization off, discovery does not send; manual preparation and per-supplier approval remain available.
@@ -54,6 +56,6 @@ The live parser uses DOM anchors and visible text rather than coordinates. It fi
 
 ## Validation performed in this workspace (2026-12-01)
 
-**Automated checks:** Run `python -m unittest discover -s tests -v` and `node tests/test_supplier_filters.js`. Tests use mocked browsers; no suppliers are contacted.
+**Automated checks:** Run `python -m unittest discover -s tests -v`, `node tests/test_supplier_filters.js`, and `node tests/test_supplier_dom.js`. Tests use mocked browsers and DOM fixtures; no suppliers are contacted.
 
 **Not tested / blocked:** the Chromium binary could not be downloaded in this network-restricted environment. The corrected route (Supplier List → supplier name → supplier profile → profile Contact Us tab → Showroom Website → external supplier site → external Contact Us → form review) has not been exercised against the live site. Live navigation, supplier/contact capture, end-to-end resume, and form preparation remain to be verified in an environment with Chromium installed and permitted target-site access. No external inquiry was submitted.

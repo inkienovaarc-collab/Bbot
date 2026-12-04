@@ -26,7 +26,7 @@ class CampaignIn(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     product: str = Field(min_length=2, max_length=200)
     specs: str = Field(default="", max_length=2000)
-    target_count: int = Field(ge=1, le=50)
+    target_count: int = Field(ge=1)
     location: str = Field(default="", max_length=150)
     moq: str = Field(default="", max_length=250)
     requirements: str = Field(default="", max_length=1500)
@@ -53,7 +53,7 @@ class CampaignIn(BaseModel):
 
 
 class CampaignEdit(BaseModel):
-    target_count: int = Field(ge=1, le=50)
+    target_count: int = Field(ge=1)
     inquiry_message: str = Field(min_length=5, max_length=5000)
 
 

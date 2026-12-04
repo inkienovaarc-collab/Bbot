@@ -43,6 +43,7 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(_profile_url("https://chinamaygood.en.made-in-china.com/product/supplier-roof-hatch.html"))
         self.assertTrue(_profile_url("https://www.made-in-china.com/company-botfine.html"))
         self.assertEqual(_profile_key("https://juzhitrading.en.made-in-china.com/?utm_source=mic"), _profile_key("https://juzhitrading.en.made-in-china.com/"))
+        self.assertEqual(_profile_key("https://juzhitrading.en.made-in-china.com/contact-info.html"), _profile_key("https://juzhitrading.en.made-in-china.com/"))
         self.assertFalse(_profile_url("https://www.made-in-china.com/product-abc.html"))
         self.assertFalse(_is_mic("https://made-in-china.com.attacker.example/company-abc"))
 
@@ -95,7 +96,7 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(any(e["stage"] == "EDIT" for e in events("c1")))
 
     def test_edit_validates_fields_and_missing_campaign(self):
-        for target, message in ((0, "valid message"), (51, "valid message"), (1, "tiny"), (1, "x" * 5001)):
+        for target, message in ((0, "valid message"), (1, "tiny"), (1, "x" * 5001)):
             with self.subTest(target=target, length=len(message)), self.assertRaises(ValidationError):
                 CampaignEdit(target_count=target, inquiry_message=message)
         with self.assertRaises(HTTPException) as error:

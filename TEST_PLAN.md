@@ -14,6 +14,7 @@ From the repository root with the project's virtual environment active:
 ```text
 python -m unittest discover -s tests -v
 node tests/test_supplier_filters.js
+node tests/test_supplier_dom.js
 ```
 
 Expected: all tests pass. Automated browser tests are mocks; they do not establish that real supplier websites work.
@@ -25,6 +26,8 @@ For each row record date, campaign ID, test destination, result, evidence, and p
 | Case | Procedure | Expected |
 |---|---|---|
 | Legacy authorization | Open an existing campaign that had only manual submission authorization. | Automatic sends remain off. Explicitly enabling them requires a stopped worker and confirmation. |
+| Pagination and relevance | With automatic authorization off, run a search with multiple Supplier List pages and compare the dashboard with the site’s supplier-name listings on each page. | Next pages are traversed, genuine supplier cards are deduplicated, and product, navigation, ad and unrelated links are not added. Existing older rows are preserved and may still need separate review. Layout changes or challenges may stop discovery. |
+| Target above 50 | Create and edit a campaign with a target such as 100; run discovery without send authorization. | Values above 50 are accepted; discovery traverses available pages while processing stays within the target. |
 | No authorization | In the isolated test campaign leave automatic authorization off and run discovery. | No automatic inquiry is sent. |
 | Automatic success | With permission, use a fresh isolated campaign, verified reply email, a clearly mappable test form, and enable automatic inquiries. Start it. | Eligible form is filled and clicked once without per-supplier approval. Record shows `SUBMITTED`, attempt time, newly observed supplier-site confirmation text, and a screenshot link if capture succeeded. Verify the received inquiry on the test system. |
 | Exact message | Use a distinctive message with punctuation and line breaks. Compare the test receiver's content with the campaign entry. | The message matches as entered; no generated text is added. |
