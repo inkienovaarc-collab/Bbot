@@ -824,15 +824,55 @@ async def close_prepared_sessions_for_campaign(campaign_id: str):
             await _close_prepared_session(supplier_id)
 
 
+def _prepared_session_is_open(session: dict | None) -> bool:
+    if not session: return False
+    try: return session["browser"].is_connected() and not session["page"].is_closed()
+    except Exception: return False
+
+
+async def _bring_prepared_session_to_front(supplier_id: int) -> bool:
+    session = _PREPARED_SESSIONS.get(supplier_id)
+    if not _prepared_session_is_open(session): return False
+    try:
+        await session["page"].bring_to_front()
+        return _prepared_session_is_open(session)
+    except Exception:
+        # A window-manager focus failure must not destroy a still-live review session.
+        return _prepared_session_is_open(session)
+
+
+async def close_prepared_one(supplier_id: int):
+    """Close a user's prepared review window without sending and restore eligibility to prepare again."""
+    lock = _prepared_lock(supplier_id)
+    async with lock:
+        supplier = db.get_supplier(supplier_id)
+        if not supplier: raise ValueError("Supplier record not found")
+        if supplier["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+            raise ValueError("Supplier does not have an open review session")
+        meta = (supplier.get("form_map") or {}).get("__form__", {})
+        restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        await _close_prepared_session(supplier_id)
+        db.update_supplier(supplier_id, status=restored, stage="Review browser closed by user; no inquiry was sent", error=supplier.get("error") or "")
+        db.log(supplier["campaign_id"], "User closed the prepared review browser; no inquiry was sent.", "PREPARE", supplier_id=supplier_id)
+        return db.get_supplier(supplier_id)
+
+
 async def prepare_one(supplier_id: int):
     """Open the supplier inquiry page visibly, fill only mapped verified values, and stop."""
+    async with _prepared_lock(supplier_id):
+        return await _prepare_one_locked(supplier_id)
+
+
+async def _prepare_one_locked(supplier_id: int):
     s = db.get_supplier(supplier_id)
     if not s: raise ValueError("Supplier record not found")
-    if s["status"] == "PREPARED_FOR_REVIEW":
-        if supplier_id in _PREPARED_SESSIONS: return s
+    if s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+        session = _PREPARED_SESSIONS.get(supplier_id)
+        if await _bring_prepared_session_to_front(supplier_id): return s
+        if session: await _close_prepared_session(supplier_id)
         meta = (s.get("form_map") or {}).get("__form__", {})
-        restored = meta.get("detected_status") or "INQUIRY_FORM_FOUND"
-        db.update_supplier(supplier_id, status=restored, stage="Prepared browser session unavailable; reopening the form for review")
+        restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        db.update_supplier(supplier_id, status=restored, stage="Review browser session ended; prepare again if eligible")
         s = db.get_supplier(supplier_id)
     if s["status"] not in ("INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED"):
         raise ValueError(f"Supplier form is not eligible for preparation (status: {s['status']})")
@@ -848,88 +888,98 @@ async def prepare_one(supplier_id: int):
         raise ValueError("The form destination is external, unsafe, or unverified; preparation is blocked")
     if not s.get("inquiry_form_url") or not _safe_public_url(s["inquiry_form_url"]):
         raise ValueError("The supplier Contact Us form URL is not a safe public HTTP(S) URL")
-    lock = _prepared_lock(supplier_id)
-    async with lock:
-        if supplier_id in _PREPARED_SESSIONS:
-            return db.get_supplier(supplier_id)
-        db.update_supplier(supplier_id, stage="Opening visible supplier form for preparation", error="")
-        pw = browser = None
-        try:
-            pw = await async_playwright().start()
-            browser = await pw.chromium.launch(headless=False)
-            context = await browser.new_context()
-            await context.route("**/*", _guard_route)
-            page = await context.new_page()
-            await _safe_goto(page, s["inquiry_form_url"])
-            if await _challenge(page):
-                raise RuntimeError("Human verification is required; preparation stopped without bypassing it")
-            expected_url = meta.get("frame_url") or page.url
-            frame_name = meta.get("frame_name") or ""
-            frame = next((candidate for candidate in page.frames if candidate.url == expected_url and (not frame_name or candidate.name == frame_name)), None)
-            if frame is None:
-                expected = urlparse(expected_url)
-                frame = next((candidate for candidate in page.frames if _same_supplier_site(candidate.url, _host(s["website_url"])) and
-                              urlparse(candidate.url).path == expected.path), None)
-            if frame is None and _same_supplier_site(expected_url, _host(s["website_url"])):
-                frame = page.main_frame
-            if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
-                raise RuntimeError("The saved inquiry form frame is unavailable or not on the verified supplier site")
-            selector = meta.get("form_selector") or ""
-            if not selector: raise RuntimeError("Saved record has no scoped supplier inquiry form")
-            form_index = int(meta.get("form_index", 0))
-            form = frame.locator(selector).nth(form_index) if selector == "form" else frame.locator(selector).first
-            if not await form.count() or not await form.is_visible(): raise RuntimeError("The saved supplier inquiry form is no longer visible")
-            if _host(page.url) != _host(s["website_url"]): raise RuntimeError("Supplier page redirected to a different host; preparation stopped")
-            live_action = await form.get_attribute("action") or frame.url
-            live_destination = urljoin(frame.url, live_action)
-            saved_destination = meta.get("destination_url") or ""
-            if not _safe_public_url(live_destination) or _host(live_destination) != _host(s["website_url"]):
-                raise RuntimeError("The live form action is external or unsafe; preparation stopped")
-            if saved_destination and not meta.get("destination_from_button") and urlparse(live_destination)._replace(fragment="").geturl() != urlparse(saved_destination)._replace(fragment="").geturl():
-                raise RuntimeError("The form action changed since detection; preparation stopped for destination review")
-            prepared_values = {}
-            errors = []
-            for role, info in fields.items():
-                if role.startswith("__") or not info.get("selector"): continue
-                value = info.get("value", "")
-                if not value:
-                    prepared_values[role] = ""
+    if await _bring_prepared_session_to_front(supplier_id):
+        return db.get_supplier(supplier_id)
+    if supplier_id in _PREPARED_SESSIONS:
+        await _close_prepared_session(supplier_id)
+    db.update_supplier(supplier_id, stage="Opening visible supplier form for preparation", error="")
+    pw = browser = page = None
+    try:
+        pw = await async_playwright().start()
+        browser = await pw.chromium.launch(headless=False)
+        context = await browser.new_context()
+        await context.route("**/*", _guard_route)
+        page = await context.new_page()
+        await _safe_goto(page, s["inquiry_form_url"])
+        if await _challenge(page):
+            raise RuntimeError("Human verification is required; preparation stopped without bypassing it")
+        expected_url = meta.get("frame_url") or page.url
+        frame_name = meta.get("frame_name") or ""
+        frame = next((candidate for candidate in page.frames if candidate.url == expected_url and (not frame_name or candidate.name == frame_name)), None)
+        if frame is None:
+            expected = urlparse(expected_url)
+            frame = next((candidate for candidate in page.frames if _same_supplier_site(candidate.url, _host(s["website_url"])) and
+                          urlparse(candidate.url).path == expected.path), None)
+        if frame is None and _same_supplier_site(expected_url, _host(s["website_url"])):
+            frame = page.main_frame
+        if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
+            raise RuntimeError("The saved inquiry form frame is unavailable or not on the verified supplier site")
+        selector = meta.get("form_selector") or ""
+        if not selector: raise RuntimeError("Saved record has no scoped supplier inquiry form")
+        form_index = int(meta.get("form_index", 0))
+        form = frame.locator(selector).nth(form_index) if selector == "form" else frame.locator(selector).first
+        if not await form.count() or not await form.is_visible(): raise RuntimeError("The saved supplier inquiry form is no longer visible")
+        if _host(page.url) != _host(s["website_url"]): raise RuntimeError("Supplier page redirected to a different host; preparation stopped")
+        live_action = await form.get_attribute("action") or frame.url
+        live_destination = urljoin(frame.url, live_action)
+        saved_destination = meta.get("destination_url") or ""
+        if not _safe_public_url(live_destination) or _host(live_destination) != _host(s["website_url"]):
+            raise RuntimeError("The live form action is external or unsafe; preparation stopped")
+        if saved_destination and not meta.get("destination_from_button") and urlparse(live_destination)._replace(fragment="").geturl() != urlparse(saved_destination)._replace(fragment="").geturl():
+            raise RuntimeError("The form action changed since detection; preparation stopped for destination review")
+        prepared_values = {}
+        errors = []
+        for role, info in fields.items():
+            if role.startswith("__") or not info.get("selector"): continue
+            value = info.get("value", "")
+            if not value:
+                prepared_values[role] = ""
+                continue
+            locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
+            try:
+                if not await locator.count() or not await locator.is_visible() or not await locator.is_enabled():
+                    errors.append(f"{role}: mapped control is not currently visible and enabled")
                     continue
-                locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
-                try:
-                    if not await locator.count() or not await locator.is_visible() or not await locator.is_enabled():
-                        errors.append(f"{role}: mapped control is not currently visible and enabled")
-                        continue
-                    if info.get("type") == "select": await locator.select_option(label=value, timeout=3000)
-                    else: await locator.fill(value, timeout=3000)
-                    live_value = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
-                    if live_value != value: errors.append(f"{role}: live field did not match the campaign value")
-                    else: prepared_values[role] = live_value
-                except Exception as exc:
-                    errors.append(f"{role}: could not fill the mapped control ({type(exc).__name__})")
-            if await _challenge(page): raise RuntimeError("Human verification appeared during preparation; stopped for a person")
-            if errors: raise RuntimeError("Some confidently mapped fields could not be verified: " + "; ".join(errors[:8]))
-            _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
-                                               "form":form,"meta":meta,"fields":fields,"prepared_values":prepared_values,
-                                               "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"baseline_text":(await page.locator("body").inner_text(timeout=3000)).lower()}
-            prepared_status = "PREPARED_FOR_REVIEW"
-            meta["detected_status"] = s["status"]
-            meta["prepared_at"] = db.now()
-            meta["prepared_values"] = prepared_values
-            db.update_supplier(supplier_id, form_map=fields, status=prepared_status, stage="Prepared in visible browser; awaiting explicit review and approval", error="")
-            db.log(c["id"], "Campaign-specific contact and inquiry values were filled in the visible supplier form. No Send control was clicked; awaiting user review.", "PREPARE", supplier_id=supplier_id)
+                if info.get("type") == "select": await locator.select_option(label=value, timeout=3000)
+                else: await locator.fill(value, timeout=3000)
+                live_value = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                if live_value != value: errors.append(f"{role}: live field did not match the campaign value")
+                else: prepared_values[role] = live_value
+            except Exception as exc:
+                errors.append(f"{role}: could not fill the mapped control ({type(exc).__name__})")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during preparation; stopped for a person")
+        if errors: raise RuntimeError("Some confidently mapped fields could not be verified: " + "; ".join(errors[:8]))
+        _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
+                                           "form":form,"meta":meta,"fields":fields,"prepared_values":prepared_values,
+                                           "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"baseline_text":(await page.locator("body").inner_text(timeout=3000)).lower()}
+        prepared_status = "PREPARED_FOR_REVIEW"
+        meta.pop("review_restore_status", None)
+        meta["detected_status"] = s["status"]
+        meta["prepared_at"] = db.now()
+        meta["prepared_values"] = prepared_values
+        db.update_supplier(supplier_id, form_map=fields, status=prepared_status, stage="Prepared in visible browser; stays open until you close it or approve sending", error="")
+        db.log(c["id"], "Campaign-specific contact and inquiry values were filled in the visible supplier form. The browser remains open for review; no Send control was clicked.", "PREPARE", supplier_id=supplier_id)
+        return db.get_supplier(supplier_id)
+    except Exception as exc:
+        status = "HUMAN_VERIFICATION_REQUIRED" if "verification" in str(exc).lower() else s["status"]
+        review_session = {"playwright":pw,"browser":browser,"context":locals().get("context"),"page":page,"campaign_id":c["id"],"review_only":True}
+        if _prepared_session_is_open(review_session):
+            # Keep the window available for inspection, but never allow this incomplete session to submit.
+            meta["review_restore_status"] = status
+            _PREPARED_SESSIONS[supplier_id] = review_session
+            db.update_supplier(supplier_id, form_map=fields, status="PREPARATION_NEEDS_REVIEW", error=str(exc)[:600], stage="Preparation stopped; browser remains open for inspection, sending blocked")
+            db.log(c["id"], f"Form preparation stopped; browser left open for inspection and sending blocked: {exc}", "PREPARE", "WARNING", supplier_id)
             return db.get_supplier(supplier_id)
-        except Exception as exc:
-            if browser:
-                try: await browser.close()
-                except Exception: pass
-            if pw:
-                try: await pw.stop()
-                except Exception: pass
-            status = "HUMAN_VERIFICATION_REQUIRED" if "verification" in str(exc).lower() else s["status"]
-            db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Preparation stopped for review")
-            db.log(c["id"], f"Form preparation stopped: {exc}", "PREPARE", "WARNING", supplier_id)
-            raise
+        _PREPARED_SESSIONS.pop(supplier_id, None)
+        if browser:
+            try: await browser.close()
+            except Exception: pass
+        if pw:
+            try: await pw.stop()
+            except Exception: pass
+        db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Preparation stopped; review browser is unavailable")
+        db.log(c["id"], f"Form preparation stopped: {exc}", "PREPARE", "WARNING", supplier_id)
+        raise
 
 
 async def submit_one(supplier_id: int):
@@ -946,7 +996,8 @@ async def submit_one(supplier_id: int):
     lock = _prepared_lock(supplier_id)
     async with lock:
         session = _PREPARED_SESSIONS.get(supplier_id)
-        if not session: raise ValueError("The visible prepared browser session is no longer available; re-prepare the form before approving a send")
+        if not session or session.get("review_only") or not _prepared_session_is_open(session):
+            raise ValueError("A live visible prepared browser session is required before approving a send; re-prepare the form")
         # Claim the irreversible action before any submit interaction; a failure after this write is never retried.
         with db.connect() as conn:
             cur = conn.execute("UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=?,stage='Send approved; outcome not yet known',updated_at=? WHERE id=? AND status='PREPARED_FOR_REVIEW'", (db.now(), db.now(), supplier_id))

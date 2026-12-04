@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db
-from .engine import close_all_prepared_sessions, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one
+from .engine import close_all_prepared_sessions, close_prepared_one, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one
 
 TASKS: dict[str, asyncio.Task] = {}
 ROOT = Path(__file__).resolve().parent
@@ -223,6 +223,15 @@ async def prepare(sid: int):
         return await prepare_one(sid)
     except ValueError as e: raise HTTPException(409,str(e))
     except Exception as e: raise HTTPException(409,str(e))
+
+
+@app.post("/api/suppliers/{sid}/close-prepared")
+async def close_prepared(sid: int):
+    s=db.get_supplier(sid)
+    if not s: raise HTTPException(404,"Supplier not found")
+    try:
+        return await close_prepared_one(sid)
+    except ValueError as e: raise HTTPException(409,str(e))
 
 
 @app.post("/api/suppliers/{sid}/approve-send")

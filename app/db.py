@@ -114,16 +114,16 @@ def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
         campaign_row = c.execute("SELECT state FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         if campaign_row is None or campaign_row["state"] not in ("COMPLETED", "FAILED", "STOPPED"):
             return False, 0, 0
-        protected = ("SUBMITTED", "SUBMISSION_UNCONFIRMED", "HUMAN_VERIFICATION_REQUIRED", "SKIPPED")
+        protected = ("SUBMITTED", "SUBMISSION_UNCONFIRMED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "SKIPPED")
         protected_count = c.execute(
-            "SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND (status IN (?,?,?,?) OR COALESCE(submission_timestamp,'')!='')",
+            "SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND (status IN (?,?,?,?,?) OR COALESCE(submission_timestamp,'')!='')",
             (campaign_id, *protected),
         ).fetchone()[0]
         cursor = c.execute(
             """UPDATE suppliers SET status='DISCOVERED',stage='Campaign restart queued',error='',attempts=0,
                contact_now_target_url='',website_url='',contact_page_url='',inquiry_form_url='',country='',contact_email='',
                contact_details='{}',supplier_emails='[]',form_map='{}',updated_at=?
-               WHERE campaign_id=? AND status NOT IN (?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
+               WHERE campaign_id=? AND status NOT IN (?,?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
             (now(), campaign_id, *protected),
         )
         c.execute("UPDATE campaigns SET state='CREATED',error='',stage='Restart queued',updated_at=? WHERE id=?", (now(), campaign_id))
@@ -160,7 +160,7 @@ def stats(campaign_id: str):
     with connect() as c:
         rows = c.execute("SELECT status,COUNT(*) n FROM suppliers WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
     by = {r["status"]: r["n"] for r in rows}
-    issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
+    issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
     return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED")),
             "submitted": by.get("SUBMITTED", 0), "unconfirmed": by.get("SUBMISSION_UNCONFIRMED", 0),
             "skipped": by.get("SKIPPED", 0), "errors": sum(by.get(status, 0) for status in issue_statuses),

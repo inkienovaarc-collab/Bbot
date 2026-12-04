@@ -2,12 +2,13 @@ import asyncio
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError
 
 from app import db
 from app.main import TASKS, CampaignIn, create_campaign, events, get_campaign, worker_active
-from app.engine import _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, prepare_one, submit_one
+from app.engine import _PREPARED_SESSIONS, _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, close_prepared_one, prepare_one, submit_one
 
 
 class _EmailPage:
@@ -228,6 +229,146 @@ Unlabeled marketing copy that must not be treated as contact data."""
             asyncio.run(prepare_one(sid))
         self.assertEqual(db.get_supplier(sid)["status"], "INQUIRY_FORM_FOUND")
 
+    def test_open_prepared_browser_action_brings_existing_window_to_front(self):
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Prepared vendor", "https://www.made-in-china.com/company-prepared.html", "PREPARED_FOR_REVIEW", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+
+        class FakeBrowser:
+            def is_connected(self): return True
+        class FakePage:
+            brought_to_front = False
+            def is_closed(self): return False
+            async def bring_to_front(self): self.brought_to_front = True
+        page = FakePage()
+        _PREPARED_SESSIONS[sid] = {"browser":FakeBrowser(),"page":page,"campaign_id":"c1"}
+        try:
+            asyncio.run(prepare_one(sid))
+        finally:
+            _PREPARED_SESSIONS.pop(sid, None)
+        self.assertTrue(page.brought_to_front)
+
+    def test_user_can_close_prepared_browser_without_sending_and_prepare_again(self):
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Prepared vendor", "https://www.made-in-china.com/company-prepared.html", "PREPARED_FOR_REVIEW", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        db.update_supplier(sid, form_map={"__form__":{"detected_status":"INQUIRY_FORM_FOUND"}})
+
+        class FakeBrowser:
+            closed = False
+            async def close(self): self.closed = True
+        class FakePlaywright:
+            stopped = False
+            async def stop(self): self.stopped = True
+        browser, playwright = FakeBrowser(), FakePlaywright()
+        _PREPARED_SESSIONS[sid] = {"browser":browser,"playwright":playwright,"campaign_id":"c1"}
+        try:
+            result = asyncio.run(close_prepared_one(sid))
+        finally:
+            _PREPARED_SESSIONS.pop(sid, None)
+        self.assertTrue(browser.closed)
+        self.assertTrue(playwright.stopped)
+        self.assertEqual(result["status"], "INQUIRY_FORM_FOUND")
+        self.assertEqual(result["stage"], "Review browser closed by user; no inquiry was sent")
+
+    def test_successful_preparation_retains_browser_until_closed(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET show_browser=1 WHERE id='c1'")
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Vendor", "https://www.made-in-china.com/company-vendor.html", "INQUIRY_FORM_FOUND", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        db.update_supplier(sid, website_url="https://vendor.example", inquiry_form_url="https://vendor.example/contact", form_map={"__form__":{"conventional":True,"destination_safe_public_http":True,"destination_same_origin":True,"form_selector":"form"}})
+        form = MagicMock()
+        form.count = AsyncMock(return_value=1)
+        form.is_visible = AsyncMock(return_value=True)
+        form.get_attribute = AsyncMock(return_value="/contact")
+        frame = MagicMock()
+        frame.url = "https://vendor.example/contact"
+        frame.name = ""
+        frame.locator.return_value.nth.return_value = form
+        page = MagicMock()
+        page.url = frame.url
+        page.frames = [frame]
+        page.is_closed.return_value = False
+        page.locator.return_value.inner_text = AsyncMock(return_value="Contact us")
+        context = MagicMock()
+        context.route = AsyncMock()
+        context.new_page = AsyncMock(return_value=page)
+        browser = MagicMock()
+        browser.is_connected.return_value = True
+        browser.new_context = AsyncMock(return_value=context)
+        browser.close = AsyncMock()
+        playwright = MagicMock()
+        playwright.chromium.launch = AsyncMock(return_value=browser)
+        playwright.stop = AsyncMock()
+        factory = MagicMock()
+        factory.start = AsyncMock(return_value=playwright)
+        try:
+            with patch("app.engine.async_playwright", return_value=factory), patch("app.engine._safe_goto", new_callable=AsyncMock), patch("app.engine._challenge", new_callable=AsyncMock, return_value=False):
+                result = asyncio.run(prepare_one(sid))
+            self.assertEqual(result["status"], "PREPARED_FOR_REVIEW")
+            self.assertIn(sid, _PREPARED_SESSIONS)
+            browser.close.assert_not_awaited()
+            playwright.stop.assert_not_awaited()
+            asyncio.run(close_prepared_one(sid))
+            browser.close.assert_awaited_once()
+            playwright.stop.assert_awaited_once()
+        finally:
+            _PREPARED_SESSIONS.pop(sid, None)
+
+    def test_preparation_problem_keeps_browser_for_inspection_but_blocks_send(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET show_browser=1,submission_authorized=1 WHERE id='c1'")
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Vendor", "https://www.made-in-china.com/company-vendor.html", "INQUIRY_FORM_FOUND", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        db.update_supplier(sid, website_url="https://vendor.example", inquiry_form_url="https://vendor.example/contact", form_map={"__form__":{"conventional":True,"destination_safe_public_http":True,"destination_same_origin":True}})
+        page = MagicMock()
+        page.is_closed.return_value = False
+        context = MagicMock()
+        context.route = AsyncMock()
+        context.new_page = AsyncMock(return_value=page)
+        browser = MagicMock()
+        browser.is_connected.return_value = True
+        browser.new_context = AsyncMock(return_value=context)
+        browser.close = AsyncMock()
+        playwright = MagicMock()
+        playwright.chromium.launch = AsyncMock(return_value=browser)
+        playwright.stop = AsyncMock()
+        factory = MagicMock()
+        factory.start = AsyncMock(return_value=playwright)
+        try:
+            with patch("app.engine.async_playwright", return_value=factory), patch("app.engine._safe_goto", new_callable=AsyncMock), patch("app.engine._challenge", new_callable=AsyncMock, return_value=True):
+                result = asyncio.run(prepare_one(sid))
+            self.assertEqual(result["status"], "PREPARATION_NEEDS_REVIEW")
+            self.assertIn("sending blocked", result["stage"])
+            browser.close.assert_not_awaited()
+            with self.assertRaisesRegex(ValueError, "must be prepared"):
+                asyncio.run(submit_one(sid))
+            result = asyncio.run(close_prepared_one(sid))
+            self.assertEqual(result["status"], "HUMAN_VERIFICATION_REQUIRED")
+            self.assertIn("verification", result["error"].lower())
+            browser.close.assert_awaited_once()
+        finally:
+            _PREPARED_SESSIONS.pop(sid, None)
+
+    def test_review_table_and_sidebar_have_scroll_and_collapse_controls(self):
+        root = Path(__file__).resolve().parents[1] / "app" / "static"
+        html = (root / "index.html").read_text()
+        script = (root / "app.js").read_text()
+        style = (root / "style.css").read_text()
+        self.assertIn('id="sidebarToggle"', html)
+        self.assertIn('aria-controls="appSidebar"', html)
+        self.assertIn("sidebar-collapsed", script)
+        self.assertIn("max-height:min(68vh,680px)", style)
+        self.assertIn("position:sticky;top:0", style)
+        self.assertIn('id="supplierScrollTop"', script)
+        self.assertIn("tableScroll.scrollLeft=topScroll.scrollLeft", script)
+        self.assertIn("topScroll.scrollLeft=tableScroll.scrollLeft", script)
+        self.assertIn("class=\"secondary close-prepared\"", script)
+
     def test_submission_requires_a_prepared_live_review_session(self):
         with db.connect() as c:
             c.execute("UPDATE campaigns SET submission_authorized=1 WHERE id='c1'")
@@ -283,6 +424,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
                 ("Already sent", "SUBMITTED", db.now(), 1),
                 ("Uncertain send", "SUBMISSION_UNCONFIRMED", db.now(), 1),
                 ("Needs human verification", "HUMAN_VERIFICATION_REQUIRED", "", 1),
+                ("Preparation issue", "PREPARATION_NEEDS_REVIEW", "", 1),
                 ("Skipped", "SKIPPED", "", 1),
             ]
             for name, status, timestamp, attempts in rows:
@@ -294,7 +436,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
                            '[{"email":"sales@vendor.example","source_url":"https://vendor.example"}]', '{"email":{}}', db.now(), db.now()))
         restarted, reset_count, preserved_count = db.restart_campaign("c1")
         self.assertTrue(restarted)
-        self.assertEqual((reset_count, preserved_count), (1, 4))
+        self.assertEqual((reset_count, preserved_count), (1, 5))
         campaign = db.campaign("c1")
         self.assertEqual(campaign["state"], "CREATED")
         suppliers = {s["name"]:s for s in db.suppliers("c1")}
@@ -302,7 +444,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         self.assertEqual(suppliers["Retry me"]["attempts"], 0)
         self.assertEqual(suppliers["Retry me"]["website_url"], "")
         self.assertEqual(suppliers["Retry me"]["supplier_emails"], [])
-        for name in ("Already sent", "Uncertain send", "Needs human verification", "Skipped"):
+        for name in ("Already sent", "Uncertain send", "Needs human verification", "Preparation issue", "Skipped"):
             self.assertNotEqual(suppliers[name]["status"], "DISCOVERED")
         self.assertTrue(suppliers["Already sent"]["submission_timestamp"])
         self.assertTrue(suppliers["Uncertain send"]["submission_timestamp"])

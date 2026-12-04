@@ -11,3 +11,22 @@
 .campaign-step{min-height:180px}.supplier-email-list{margin-top:6px;padding-top:5px;border-top:1px solid #edf0ed;font-size:10px}.supplier-email-list>div{margin-top:4px;overflow-wrap:anywhere}.supplier-email-list small,.draft-fields small{display:block;color:#79877e;font-size:9px;font-weight:400;margin-top:2px}.supplier-email-list .link{font-size:9px}
 .status.PREPARED_FOR_REVIEW{background:#e3f4e8;color:#21613c}.status.FORM_FOUND_FIELD_MAPPING_INCOMPLETE,.status.FORM_FOUND_NEEDS_REVIEW,.status.FORM_FOUND_VALIDATION_FAILED,.status.FORM_FOUND_DESTINATION_UNVERIFIED,.status.FORM_INACCESSIBLE{background:#fff3db;color:#8b641d}
 .delete-campaign:disabled,.danger:disabled{opacity:.55;cursor:wait}
+
+/* Supplier review remains navigable even with a long, wide table. */
+#detailView .table-wrap{max-height:min(68vh,680px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+#detailView .table-wrap thead th{position:sticky;top:0;z-index:2;box-shadow:0 1px 0 var(--line)}
+
+/* Keep sidebar controls available while allowing the workspace to reclaim its width. */
+.sidebar{transition:transform .2s ease}
+.main{transition:margin-left .2s ease}
+.topbar-start{display:flex;align-items:center;gap:14px}
+.sidebar-toggle{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:6px;background:#fff;color:#43574b;padding:7px 10px;font:600 11px 'DM Sans',sans-serif;cursor:pointer}
+.sidebar-toggle:hover{background:#f1f5f1}
+.sidebar-toggle:focus-visible{outline:2px solid #53916b;outline-offset:2px}
+.layout.sidebar-collapsed .sidebar{transform:translateX(-100%);visibility:hidden}
+.layout.sidebar-collapsed .main{margin-left:0}
+@media(max-width:650px){.layout.sidebar-collapsed .sidebar{display:none}.topbar-start{gap:8px}.sidebar-toggle{padding:7px 8px}.sidebar-toggle span{display:none}}
+.table-scroll-top{overflow-x:auto;overflow-y:hidden;height:18px;scrollbar-gutter:stable}
+.table-scroll-top>div{height:1px}
+.table-scroll-top:focus-visible,#supplierTableScroll:focus-visible{outline:2px solid #53916b;outline-offset:-2px}
+.status.PREPARATION_NEEDS_REVIEW{background:#fff3db;color:#8b641d}
