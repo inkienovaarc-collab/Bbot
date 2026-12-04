@@ -1,0 +1,46 @@
+# Automatic inquiry and supplier-filter test plan
+
+## Safety and scope
+
+- Automated tests below use mocked browsers and **do not send inquiries**.
+- For any live test, use an isolated database, a supplier/test form you own or have explicit permission to contact, and a test campaign with no unintended suppliers. Table filters are view-only: they will not restrict automatic sending. The dashboard does not provide a way to substitute an arbitrary test URL for a discovered supplier. If you cannot arrange an isolated permitted test supplier through the discovery workflow, do not run a live send test.
+- A visible supplier-site confirmation is evidence of what the site displayed, not proof of delivery to or reading by a person. Screenshots may contain sensitive data; protect the dashboard and `data/` folder.
+- Run Bbot locally with Chromium installed and access to Made-in-China and the authorized test site. If the test requires a visible review window, use an unlocked desktop and enable **Show live browser window** when creating the campaign.
+
+## 1. Automated regression checks
+
+From the repository root with the project's virtual environment active:
+
+```text
+python -m unittest discover -s tests -v
+node tests/test_supplier_filters.js
+node tests/test_supplier_dom.js
+```
+
+Expected: all tests pass. Automated browser tests are mocks; they do not establish that real supplier websites work.
+
+## 2. Dashboard and controlled live checks
+
+For each row record date, campaign ID, test destination, result, evidence, and pass/fail. Use a fresh permitted test record when a case requires a send; never reset or retry an uncertain attempt without independently verifying the outcome.
+
+| Case | Procedure | Expected |
+|---|---|---|
+| Legacy authorization | Open an existing campaign that had only manual submission authorization. | Automatic sends remain off. Explicitly enabling them requires a stopped worker and confirmation. |
+| Pagination and relevance | With automatic authorization off, run a search with multiple Supplier List pages and compare the dashboard with the site’s supplier-name listings on each page, including a supplier whose card has no Business Type. | Next pages are traversed even when page 1 and page 2 use different supported URL formats; qualifying cards without Business Type are included. Supplier cards are deduplicated, and product, navigation, ad and unrelated links are not added. Existing older rows are preserved and may still need separate review. Layout changes or challenges may stop discovery. |
+| Target above 50 | Create and edit a campaign with a target such as 100; run discovery without send authorization. | Values above 50 are accepted; discovery traverses available pages while processing stays within the target. |
+| No authorization | In the isolated test campaign leave automatic authorization off and run discovery. | No automatic inquiry is sent. |
+| Automatic success | With permission, use a fresh isolated campaign, verified reply email, a clearly mappable test form, and enable automatic inquiries. Start it. | Eligible form is filled and clicked once without per-supplier approval. Record shows `SUBMITTED`, attempt time, newly observed supplier-site confirmation text, and a screenshot link if capture succeeded. Verify the received inquiry on the test system. |
+| Exact message | Use a distinctive message with punctuation and line breaks. Compare the test receiver's content with the campaign entry. | The message matches as entered; no generated text is added. |
+| No confirmation | Use a permitted form that accepts one submission but displays no recognized success response. | `SUBMISSION_UNCONFIRMED` is shown; do not automatically retry. The absence of recognized evidence is not proof of failure. |
+| Verification | Test a challenge or login requirement before submission. | No click is made; the record shows human verification needed. No challenge is bypassed. |
+| Missing fields / unsafe destination | Test a form with an unknown required field or a cross-origin/unsafe action. | No automatic send; the reason is visible and the record requires attention. |
+| Stop / disable | Before a send, stop the campaign or use **Disable automatic sends**; also test pausing and resuming at a safe checkpoint. | No new auto-send claim after stop/disable. An already dispatched click may still complete; inspect its outcome. |
+| No duplicate | After a confirmed or uncertain attempt, resume/restart the campaign. Inspect the controlled receiver. | That attempted supplier is not automatically sent again. Other eligible suppliers may be sent on an auto-authorized restart. |
+| Filters | Search by name and use each status, action, issue, evidence, country, contact, and date filter, singly and together. Clear filters. | Matching rows and count update; unknown country is available; clearing restores all records. Date is the processing date in UTC, not necessarily the send date; older records may have an unknown processing date. |
+| Filter isolation | In an isolated permitted campaign, filter out an eligible test supplier before processing. | The filter only hides its row; it does not block sending. Check the receiver and clear filters to see the record. Never use this test against unauthorized suppliers. |
+| Exception handling | Inspect a flagged supplier and follow its reason and contact link. If visible preparation is available, review the prepared form. | No automatic send occurs until conditions are safely met. External manual submissions are not automatically tracked in Bbot. |
+| Persistence | Refresh or restart Bbot after a confirmed and an uncertain outcome. | Attempt status, time, evidence text and any saved screenshot persist. No attempted supplier is retried automatically. |
+
+## Known limitations
+
+Supplier discovery, field mapping, success-text detection, and form behavior are heuristic. A site may show a confirmation in an unrecognized form, so an actual submission can remain unconfirmed. A site could also display misleading success text; independently check the controlled receiver. Live browser behavior and supplier websites were not tested in the development sandbox.

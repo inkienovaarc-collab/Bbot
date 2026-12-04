@@ -1,0 +1,198 @@
+"""Controlled, mocked browser tests. These tests never contact a supplier."""
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from app import db
+from app.engine import _PREPARED_SESSIONS, _guard_automatic_route, _wait_for_auto_campaign, automatic_submit_supplier
+from app.main import CampaignIn, create_campaign, authorize_auto_submit
+
+
+class AutomaticSendTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_path = db.DB_PATH
+        db.DB_PATH = Path(self.tmp.name) / 'test.sqlite3'
+        db.init_db()
+        with db.connect() as c:
+            c.execute("""INSERT INTO campaigns(id,name,product,target_count,company,contact_name,reply_email,email_verified,
+                         inquiry_message,state,submission_authorized,auto_submit_authorized,created_at,updated_at)
+                         VALUES('c1','Campaign','valves',3,'Company','Buyer','buyer@example.org',1,?,'RUNNING',1,1,?,?)""",
+                      ('  Exact inquiry.\nSecond line.  ', db.now(), db.now()))
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,website_url,inquiry_form_url,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                      ('c1', 'Vendor', 'https://vendor.example/profile', 'INQUIRY_FORM_FOUND', 'https://vendor.example', 'https://vendor.example/contact', db.now(), db.now()))
+            self.sid = c.execute('SELECT id FROM suppliers').fetchone()[0]
+        fields = {
+            'email': {'selector':'#email','index':0,'tag':'input','type':'email','value':'buyer@example.org','required':True},
+            'message': {'selector':'#message','index':0,'tag':'textarea','type':'textarea','value':'old','required':True},
+            '__form__': {'conventional':True,'destination_safe_public_http':True,'destination_same_origin':True,
+                         'destination_url':'https://vendor.example/contact','form_selector':'form','form_index':0,
+                         'submit_supported':True,'submit_button_enabled':True,'submit_label':'send',
+                         'submit_button_selector':'button','submit_button_index':0,'missing_fields':[],
+                         'required_unmapped_fields':[],'validation_errors':[]},
+        }
+        db.update_supplier(self.sid, form_map=fields)
+        self.values = {}
+        def field(role):
+            loc = MagicMock()
+            loc.count = AsyncMock(return_value=1); loc.is_visible = AsyncMock(return_value=True); loc.is_enabled = AsyncMock(return_value=True)
+            async def fill(value, **kwargs): self.values[role] = value
+            async def value(**kwargs): return self.values.get(role, '')
+            loc.fill = AsyncMock(side_effect=fill); loc.input_value = AsyncMock(side_effect=value)
+            return loc
+        self.email = field('email'); self.message = field('message')
+        self.button = MagicMock()
+        self.button.count = AsyncMock(return_value=1); self.button.is_visible = AsyncMock(return_value=True); self.button.is_enabled = AsyncMock(return_value=True)
+        self.button.evaluate = AsyncMock(return_value='button')
+        async def button_attr(name): return {'type':'submit','formaction':'','aria-label':''}.get(name)
+        self.button.get_attribute = AsyncMock(side_effect=button_attr)
+        self.button.inner_text = AsyncMock(return_value='Send'); self.button.click = AsyncMock()
+        invalid = MagicMock(); invalid.count = AsyncMock(return_value=0)
+        form = MagicMock()
+        form.count = AsyncMock(return_value=1); form.is_visible = AsyncMock(return_value=True); form.get_attribute = AsyncMock(return_value='/contact')
+        def form_locator(selector):
+            if selector == ':invalid': return invalid
+            wrapper = MagicMock(); wrapper.nth.return_value = {'#email':self.email,'#message':self.message,'button':self.button}[selector]
+            return wrapper
+        form.locator.side_effect = form_locator
+        self.frame = MagicMock(); self.frame.url = 'https://vendor.example/contact'; self.frame.name = ''
+        self.frame.locator.return_value.nth.return_value = form
+        self.page = MagicMock(); self.page.url = self.frame.url; self.page.frames = [self.frame]; self.page.is_closed.return_value = False
+        self.page.wait_for_load_state = AsyncMock(); self.page.wait_for_timeout = AsyncMock(); self.page.screenshot = AsyncMock()
+        self.body = self.page.locator.return_value; self.body.inner_text = AsyncMock(side_effect=['Contact us', 'Thank you for your inquiry'])
+        context = MagicMock(); context.route = AsyncMock(); context.new_page = AsyncMock(return_value=self.page)
+        self.browser = MagicMock(); self.browser.is_connected.return_value = True; self.browser.new_context = AsyncMock(return_value=context); self.browser.close = AsyncMock()
+        self.playwright = MagicMock(); self.playwright.chromium.launch = AsyncMock(return_value=self.browser); self.playwright.stop = AsyncMock()
+        factory = MagicMock(); factory.start = AsyncMock(return_value=self.playwright)
+        self.patches = [patch('app.engine.async_playwright', return_value=factory), patch('app.engine._safe_goto', new_callable=AsyncMock), patch('app.engine._challenge', new_callable=AsyncMock, return_value=False)]
+        for p in self.patches: p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches): p.stop()
+        _PREPARED_SESSIONS.pop(self.sid, None)
+        db.DB_PATH = self.old_path
+        self.tmp.cleanup()
+
+    def run_auto(self): return asyncio.run(automatic_submit_supplier(self.sid))
+
+    def test_automatic_browser_blocks_cross_origin_and_private_requests(self):
+        route = MagicMock(); route.request.url = 'https://other.example/collect'; route.abort = AsyncMock(); route.continue_ = AsyncMock()
+        asyncio.run(_guard_automatic_route(route, 'https://vendor.example/contact'))
+        route.abort.assert_awaited_once(); route.continue_.assert_not_awaited()
+        allowed = MagicMock(); allowed.request.url = 'https://vendor.example/send'; allowed.abort = AsyncMock(); allowed.continue_ = AsyncMock()
+        asyncio.run(_guard_automatic_route(allowed, 'https://vendor.example/contact'))
+        allowed.continue_.assert_awaited_once(); allowed.abort.assert_not_awaited()
+        private = MagicMock(); private.request.url = 'http://127.0.0.1/private'; private.abort = AsyncMock(); private.continue_ = AsyncMock()
+        asyncio.run(_guard_automatic_route(private, 'http://127.0.0.1/'))
+        private.abort.assert_awaited_once()
+
+    def test_authorized_send_once_with_exact_message_and_confirmation(self):
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMITTED')
+        self.assertEqual(self.values['message'], '  Exact inquiry.\nSecond line.  ')
+        self.assertIn('thank you for your inquiry', result['submission_confirmation'])
+        self.assertTrue(result['submission_timestamp'])
+        self.button.click.assert_awaited_once()
+        self.playwright.chromium.launch.assert_awaited_once_with(headless=True)
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_legacy_authorization_alone_never_automatically_sends(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0 WHERE id='c1'")
+        self.assertEqual(self.run_auto()['status'], 'INQUIRY_FORM_FOUND')
+        self.button.click.assert_not_awaited()
+
+    def test_uncertain_outcome_is_not_retried(self):
+        self.body.inner_text = AsyncMock(side_effect=['Contact us', 'Thanks for visiting'])
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMISSION_UNCONFIRMED')
+        self.assertIn('unconfirmed', result['submission_confirmation'])
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_click_failure_is_unconfirmed_and_never_retried(self):
+        self.button.click = AsyncMock(side_effect=RuntimeError('navigation failed after click'))
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMISSION_UNCONFIRMED')
+        self.assertTrue(result['submission_timestamp'])
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_preclick_challenge_requires_human_and_never_clicks(self):
+        with patch('app.engine._challenge', new_callable=AsyncMock, return_value=True): result = self.run_auto()
+        self.assertEqual(result['status'], 'HUMAN_VERIFICATION_REQUIRED')
+        self.assertFalse(result.get('submission_timestamp'))
+        self.button.click.assert_not_awaited()
+
+    def test_missing_required_field_before_click_requires_attention(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET email_verified=0 WHERE id='c1'")
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.assertFalse(result.get('submission_timestamp'))
+        self.button.click.assert_not_awaited()
+
+    def test_unsafe_destination_never_clicks(self):
+        supplier = db.get_supplier(self.sid); fields = supplier['form_map']; fields['__form__']['destination_same_origin'] = False
+        db.update_supplier(self.sid, form_map=fields)
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
+
+    def test_paused_campaign_waits_until_resumed(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='PAUSED' WHERE id='c1'")
+        async def resume(_seconds):
+            with db.connect() as c: c.execute("UPDATE campaigns SET state='RUNNING' WHERE id='c1'")
+        with patch('app.engine.asyncio.sleep', new_callable=AsyncMock, side_effect=resume):
+            self.assertTrue(asyncio.run(_wait_for_auto_campaign('c1')))
+        self.assertEqual(self.run_auto()['status'], 'SUBMITTED')
+
+    def test_restart_preserves_manual_and_attempted_records(self):
+        db.update_supplier(self.sid, status='MANUAL_ACTION_REQUIRED', error='Needs human')
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET state='STOPPED' WHERE id='c1'")
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,submission_timestamp,created_at,updated_at) VALUES(?,?,?,?,?,?,?)", ('c1','Attempted','https://vendor.example/other','SUBMISSION_UNCONFIRMED',db.now(),db.now(),db.now()))
+        restarted, reset, protected = db.restart_campaign('c1')
+        self.assertTrue(restarted); self.assertEqual((reset, protected), (0, 2))
+        self.assertEqual(db.get_supplier(self.sid)['status'], 'MANUAL_ACTION_REQUIRED')
+        self.assertEqual(db.suppliers('c1')[1]['status'], 'SUBMISSION_UNCONFIRMED')
+
+    def test_stopped_campaign_never_automatically_sends(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='STOPPED' WHERE id='c1'")
+        self.assertEqual(self.run_auto()['status'], 'INQUIRY_FORM_FOUND')
+        self.button.click.assert_not_awaited()
+
+    def test_stopping_during_preclick_checks_prevents_claim_and_click(self):
+        async def stop_before_claim(**kwargs):
+            with db.connect() as c: c.execute("UPDATE campaigns SET state='STOPPED' WHERE id='c1'")
+            return 'Send'
+        self.button.inner_text = AsyncMock(side_effect=stop_before_claim)
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.assertFalse(result.get('submission_timestamp'))
+        self.button.click.assert_not_awaited()
+
+    def test_revoking_automatic_authorization_prevents_preclick_claim(self):
+        async def revoke_before_claim(**kwargs):
+            with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0 WHERE id='c1'")
+            return 'Send'
+        self.button.inner_text = AsyncMock(side_effect=revoke_before_claim)
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
+
+    def test_screenshot_failure_does_not_erase_observed_confirmation(self):
+        self.page.screenshot = AsyncMock(side_effect=RuntimeError('no screenshot'))
+        self.assertEqual(self.run_auto()['status'], 'SUBMITTED')
+        self.button.click.assert_awaited_once()
+
+    def test_legacy_and_new_campaign_authorizations_are_distinct(self):
+        payload = dict(name='New', product='valves', target_count=1, company='Company', inquiry_message='Please quote.')
+        legacy = create_campaign(CampaignIn(**payload, submission_authorized=True))
+        auto = create_campaign(CampaignIn(**payload, auto_submit_authorized=True))
+        self.assertFalse(legacy['auto_submit_authorized'])
+        self.assertTrue(auto['auto_submit_authorized'])
+        self.assertTrue(auto['submission_authorized'])
+        asyncio.run(authorize_auto_submit(legacy['id']))
+        self.assertTrue(db.campaign(legacy['id'])['auto_submit_authorized'])
+
+
+if __name__ == '__main__': unittest.main()

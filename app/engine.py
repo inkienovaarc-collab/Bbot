@@ -1,0 +1,1386 @@
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+import re
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
+from pathlib import Path
+
+from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
+
+from . import db
+from .form_detector import InquiryFormDetector, _same_origin
+from .form_utils import build_inquiry_message
+
+MIC = "https://www.made-in-china.com/"
+
+
+def _host(url: str) -> str:
+    try: return (urlparse(url).hostname or "").lower().removeprefix("www.")
+    except Exception: return ""
+
+
+def _is_mic(url: str) -> bool:
+    host = _host(url)
+    return host == "made-in-china.com" or host.endswith(".made-in-china.com")
+
+
+def _safe_public_url(url: str) -> bool:
+    try:
+        parsed=urlparse(url)
+        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password: return False
+        host=(parsed.hostname or "").lower().rstrip(".")
+        if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal", ".lan", ".home", ".test")): return False
+        try: return ipaddress.ip_address(host).is_global
+        except ValueError: return True
+    except Exception: return False
+
+
+async def _guard_route(route):
+    if not _safe_public_url(route.request.url):
+        await route.abort("blockedbyclient")
+    else:
+        await route.continue_()
+
+
+async def _guard_automatic_route(route, origin: str):
+    """Keep automatic preparation and submission on the verified form origin."""
+    if not _safe_public_url(route.request.url) or not _same_origin(route.request.url, origin):
+        await route.abort("blockedbyclient")
+    else:
+        await route.continue_()
+
+
+def _profile_key(url: str) -> str:
+    """Normalize a profile URL for re-identification, ignoring tracking query strings."""
+    try:
+        parsed = urlparse(url)
+        host = _host(url)
+        path = re.sub(r'/+', '/', parsed.path or '/').rstrip('/') or '/'
+        # A storefront's Contact Us tab and homepage are the same supplier identity.
+        if host.endswith('.made-in-china.com') and host != 'made-in-china.com' and path.casefold() == '/contact-info.html': path = '/'
+        return f"{host}{path}".casefold()
+    except Exception:
+        return ""
+
+
+def _profile_url(url: str) -> bool:
+    parsed = urlparse(url)
+    path, host = re.sub(r"/+", "/", parsed.path.lower()), _host(url)
+    if not _is_mic(url): return False
+    # Supplier storefronts commonly use a supplier-specific subdomain root.
+    # Exclude Made-in-China's own app/member/trading hosts, which are not suppliers.
+    first_label = host.split(".", 1)[0]
+    reserved = {"ai", "trading", "m", "mobile", "login", "member", "supplier", "sourcing", "service"}
+    is_supplier_subdomain = host not in ("made-in-china.com", "www.made-in-china.com") and first_label not in reserved and ".made-in-china.com" in host
+    if is_supplier_subdomain and path in ("", "/", "/index.html", "/contact-info.html"):
+        return True
+    if re.match(r"^/company-(?!search(?:/|$))[^/]+", path): return True
+    if re.match(r"^/company(?:/|_|_profile)", path): return True
+    if re.match(r"^/supplier(?:/|[-_])", path): return True
+    if re.match(r"^/showroom/", path): return True
+    return bool(re.match(r"^/catalog/", path))
+
+
+def _public_email(page_text: str, exclude: tuple[str, ...] = ()) -> str:
+    found = re.findall(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", page_text)
+    excluded = {x.lower() for x in exclude}
+    return next((x for x in found if x.lower() not in excluded and not any(t in x.lower() for t in ("example.", "@domain.com"))), "")
+
+
+async def _emails_from_page(page, exclude: tuple[str, ...] = ()) -> list[dict[str, str]]:
+    """Collect visible public email text and mailto links from the page Bbot actually opened."""
+    try:
+        payload = await page.evaluate("""() => ({url:location.href, text:document.body?.innerText||'',
+          mailtos:[...document.querySelectorAll('a[href]')].map(a=>a.getAttribute('href')||'').filter(h=>h.toLowerCase().startsWith('mailto:'))})""")
+        page_url, text, links = payload.get("url", ""), payload.get("text", ""), payload.get("mailtos", [])
+    except Exception:
+        return []
+    excluded = {value.strip().lower() for value in exclude if value}
+    found = re.findall(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", text or "")
+    for href in links or []:
+        found.extend(re.findall(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", href.split("?", 1)[0]))
+    result=[]; seen=set()
+    for email in found:
+        normalized=email.strip().lower()
+        if normalized in seen or normalized in excluded or any(token in normalized for token in ("example.", "@domain.com")): continue
+        seen.add(normalized); result.append({"email":email.strip(),"source_url":page_url or page.url})
+    return result
+
+
+def _merge_supplier_emails(existing: list[dict], additions: list[dict]) -> list[dict]:
+    merged=[]; seen=set()
+    for item in [*(existing or []), *(additions or [])]:
+        email=(item.get("email") or "").strip()
+        key=email.lower()
+        if not email or key in seen: continue
+        seen.add(key); merged.append({"email":email,"source_url":item.get("source_url","")})
+    return merged
+
+
+_CONTACT_LABELS = {
+    "contact_person": r"contact\s+(?:person|name)|person\s+in\s+charge|name\s+of\s+contact",
+    "position": r"(?:job\s+)?title|position",
+    "mobile": r"mobile(?:\s+phone)?|cell(?:ular)?(?:\s+phone)?",
+    "phone": r"telephone(?:\s+number)?|tel(?:\s*(?:no\.?|number))?|office\s+phone|phone(?:\s+number)?",
+    "fax": r"fax(?:\s+number)?",
+    "address": r"(?:company|business|office|street)?\s*address",
+}
+
+
+def _extract_contact_details(page_text: str) -> dict[str, str]:
+    """Extract only explicitly labeled public contact values from visible page text."""
+    lines = [re.sub(r"\s+", " ", line).strip() for line in page_text.splitlines()]
+    details = {}
+    for key, label_pattern in _CONTACT_LABELS.items():
+        for index, line in enumerate(lines):
+            match = re.match(rf"^(?:{label_pattern})\s*[:：]\s*(.*?)\s*$", line, re.IGNORECASE)
+            value = match.group(1).strip() if match else ""
+            bare_label = re.fullmatch(rf"(?:{label_pattern})\s*[:：]?", line, re.IGNORECASE)
+            if (match and not value) or (not match and bare_label):
+                value = next((candidate for candidate in lines[index + 1:] if candidate), "")
+                if any(re.fullmatch(rf"(?:{pattern})\s*[:：]?", value, re.IGNORECASE) for pattern in _CONTACT_LABELS.values()):
+                    value = ""
+            value = re.sub(r"\s+", " ", value).strip(" :：")
+            if value and len(value) <= 250 and not re.fullmatch(r"(?:unknown|n/?a|not available|none|[-—])", value, re.IGNORECASE):
+                details[key] = value
+                break
+    return details
+
+
+def _message(c: dict) -> str:
+    """Backward-compatible alias for the shared inquiry-message builder."""
+    return build_inquiry_message(c)
+
+
+def _refresh_saved_form_values(fields: dict, campaign: dict) -> dict:
+    """Apply current campaign policy to mappings persisted by older detector versions."""
+    fields = fields or {}
+    meta = fields.setdefault("__form__", {})
+    if "message" in fields:
+        fields["message"]["value"] = build_inquiry_message(campaign)
+    for role, source_key in (("email", "reply_email"), ("phone", "phone")):
+        if role in fields:
+            verified = bool(campaign.get(f"{role}_verified"))
+            fields[role]["value"] = (campaign.get(source_key) or "").strip() if verified else ""
+            if not verified: fields[role]["value_reason"] = f"Campaign {role} is not marked verified."
+    for role, reason in (("quantity", "Target quantity is no longer collected in campaign inquiry details."),
+                         ("subject", "Bbot no longer generates an inquiry subject.")):
+        if role in fields:
+            fields[role]["value"] = ""
+            fields[role]["value_reason"] = reason
+    meta["missing_fields"] = [role for role in ("email", "message") if not fields.get(role, {}).get("value")]
+    required_unmapped = list(meta.get("required_unmapped_fields") or [])
+    for role, info in fields.items():
+        if role.startswith("__") or not info.get("required") or info.get("value"): continue
+        label = info.get("label") or role
+        if label not in required_unmapped: required_unmapped.append(label)
+    meta["required_unmapped_fields"] = required_unmapped
+    return fields
+
+
+async def _safe_goto(page, url: str):
+    if not _safe_public_url(url): raise ValueError("Blocked non-public or non-HTTP(S) navigation target")
+    await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    try: await page.wait_for_load_state("networkidle", timeout=7000)
+    except PlaywrightTimeout: pass
+
+
+async def _click_exact_visible_text(page, text: str) -> bool:
+    candidates = page.get_by_text(text, exact=True)
+    for i in range(min(await candidates.count(), 30)):
+        el = candidates.nth(i)
+        try:
+            if await el.is_visible() and await el.is_enabled():
+                await el.click(timeout=5000)
+                try: await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except PlaywrightTimeout: pass
+                return True
+        except Exception: continue
+    return False
+
+
+def _supplier_name_from_link_text(text: str, aria: str = "") -> str:
+    name = re.sub(r"\s+", " ", (text or aria or "").strip())
+    lowered = name.casefold()
+    if len(name) < 3 or len(name) > 180 or lowered.startswith(("http://", "https://")):
+        return ""
+    if any(action in lowered for action in ("contact now", "contact us", "contact supplier", "send inquiry", "view profile")):
+        return ""
+    return name
+
+
+def _listing_supplier_name(name: str, card: dict) -> bool:
+    """Accept only the company-name link belonging to one visible supplier result card."""
+    name = _supplier_name_from_link_text(name)
+    if not name or not card.get("supplier_card") or card.get("sponsored") or card.get("product_link"):
+        return False
+    if name.casefold() in {"home", "products", "product", "company profile", "supplier profile", "website", "details", "more", "view more", "showroom", "about us", "supplier list"}:
+        return False
+    first = re.sub(r"\s+", " ", card.get("first_line", "")).strip().casefold()
+    n = name.casefold()
+    return bool(card.get("name_heading") or first == n or first.startswith(n + " "))
+
+
+_SUPPLIER_CARD_INFO = r"""a => {
+  const visible = e => !!e && !!e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  if (!visible(a)) return null;
+  let card = a.parentElement;
+  while (card && card !== document.body) {
+    const text = card.innerText || '';
+    const bt = (text.match(/business\s*type\s*[:：]/ig) || []).length;
+    const mp = (text.match(/main\s*products?\s*[:：]/ig) || []).length;
+    const location = (text.match(/city\s*\/\s*province\s*[:：]/ig) || []).length;
+    const contact = /\b(?:contact\s+now|chat\s+with\s+supplier)\b/i.test(text);
+    // Some genuine supplier cards omit Business Type, but retain their product,
+    // location and supplier-contact controls. Inspect text only; never click them.
+    if (mp && (bt || (location && contact))) {
+      // A wrapper containing multiple supplier cards is not itself a supplier card.
+      if (mp !== 1 || bt > 1 || location > 1 || text.length > 12000) return null;
+      const lines = text.split(/\n/).map(x => x.trim()).filter(Boolean);
+      const attrs = [card.className, card.id, card.getAttribute('aria-label')].join(' ');
+      let node = a, product = false, nameHeading = false;
+      while (node && node !== card) {
+        const hint = [node.className, node.id, node.getAttribute('data-testid')].join(' ').toLowerCase();
+        if (/(product[-_ ]?(item|list|name|image|card)|goods[-_ ]?(item|list|name)|sku[-_ ]|gallery)/i.test(hint)) product = true;
+        if (/(company|supplier)[-_ ]?(name|title)/i.test(hint)) nameHeading = true;
+        node = node.parentElement;
+      }
+      return {supplier_card:true, first_line:lines[0] || '', name_heading:nameHeading, product_link:product,
+              sponsored:/\b(sponsored|advertisement|promoted)\b/i.test(text + ' ' + attrs)};
+    }
+    card = card.parentElement;
+  }
+  return null;
+}"""
+
+
+async def _supplier_result_rows(page) -> list[dict]:
+    """Extract only supplier-name links inside individual Supplier List result cards."""
+    anchors = page.locator("a[href]")
+    rows, seen = [], set()
+    for i in range(await anchors.count()):
+        anchor = anchors.nth(i)
+        try:
+            if not await anchor.is_visible(): continue
+            href = urljoin(page.url, await anchor.get_attribute("href") or "")
+            if not _safe_public_url(href) or not _profile_url(href): continue
+            # Supplier listing names point to profiles, not their product/contact tabs.
+            parsed = urlparse(href)
+            if parsed.path.lower().rstrip('/').endswith('contact-info.html'): continue
+            name = _supplier_name_from_link_text((await anchor.inner_text(timeout=500)).strip(), await anchor.get_attribute("aria-label") or "")
+            card = await anchor.evaluate(_SUPPLIER_CARD_INFO)
+            if not card or not _listing_supplier_name(name, card): continue
+            profile_url = parsed._replace(query="", fragment="").geturl().rstrip("/")
+            key = _profile_key(profile_url)
+            if key not in seen:
+                seen.add(key)
+                rows.append({"name": name, "profile_url": profile_url, "profile_link_index": i})
+        except Exception:
+            continue
+    return rows
+
+
+async def _find_supplier_profile_link(page, supplier: dict):
+    """Re-identify the supplier's name/profile link. Never substitute Contact Now."""
+    wanted = _profile_key(supplier["profile_url"])
+    row = next((r for r in await _supplier_result_rows(page) if _profile_key(r["profile_url"]) == wanted), None)
+    if row is None: return None
+    return page.locator("a[href]").nth(row["profile_link_index"])
+
+
+_PAGINATION_INFO = r"""e => {
+  let node = e, disabled = false, pagination = false;
+  while (node && node !== document.body) {
+    const hint = [node.className, node.id, node.getAttribute('aria-label'), node.getAttribute('role')].join(' ');
+    const tokens = hint.split(/\s+/);
+    if (/pagination|paginator|pager/i.test(hint) || tokens.some(t => /^(?:(?:m|ui|c|search)[-_])?pages?$/i.test(t) || /^pages?[-_](?:list|nav|wrap|bar|numbers?|control|container)$/i.test(t))) pagination = true;
+    if (node.disabled || node.getAttribute('aria-disabled') === 'true' || /(?:^|\s)(disabled|is-disabled)(?:\s|$)/i.test(String(node.className || ''))) disabled = true;
+    node = node.parentElement;
+  }
+  return {pagination, disabled};
+}"""
+
+
+_SUPPLIER_SEARCH_KEYWORDS = {"word", "keyword", "searchword", "searchkey"}
+_PRETTY_SUPPLIER_SEARCH = re.compile(r"^/company-search/([^/]+)/C1/([1-9][0-9]*)\.html/?$", re.IGNORECASE)
+
+
+def _search_word_from_query(query: str) -> str | None:
+    values = [value for key, entries in parse_qs(query, keep_blank_values=True).items()
+              if key.casefold() in _SUPPLIER_SEARCH_KEYWORDS for value in entries]
+    normalized = {re.sub(r"\s+", " ", value).strip().casefold() for value in values}
+    if len(normalized) != 1 or not next(iter(normalized)): return None
+    return next(iter(normalized))
+
+
+def _pretty_supplier_word(path: str) -> str | None:
+    match = _PRETTY_SUPPLIER_SEARCH.fullmatch(path)
+    if not match: return None
+    try: keyword = unquote(match.group(1), errors="strict")
+    except (UnicodeDecodeError, ValueError): return None
+    # An encoded separator or control character cannot be part of a single search segment.
+    if not keyword or any(char in keyword for char in "/\\") or any(ord(char) < 32 for char in keyword): return None
+    return re.sub(r"\s+", " ", keyword).strip().casefold()
+
+
+def _same_supplier_results_route(target: str, first_url: str) -> bool:
+    """Accept only the original MIC supplier search and its known paginated URL format."""
+    if not _safe_public_url(target) or not _safe_public_url(first_url): return False
+    try:
+        a, b = urlparse(target), urlparse(first_url)
+        if not _is_mic(target) or not _is_mic(first_url): return False
+        def origin(p): return (p.scheme.lower(), (p.hostname or "").lower(), p.port or (443 if p.scheme.lower() == "https" else 80))
+        if origin(a) != origin(b): return False
+        source_legacy = b.path.rstrip("/").casefold() == "/companysearch.do"
+        target_legacy = a.path.rstrip("/").casefold() == "/companysearch.do"
+        source_pretty, target_pretty = _pretty_supplier_word(b.path), _pretty_supplier_word(a.path)
+        if source_legacy:
+            expected = _search_word_from_query(b.query)
+            # Never infer the keyword from a malformed or ambiguous original search.
+            if expected is None: return a.path == b.path and a.query == b.query
+            if target_legacy: return _search_word_from_query(a.query) == expected
+            if target_pretty is None: return False
+            # MIC encodes spaces in this path as %2B. Preserve literal plus signs
+            # in the original query rather than treating them as interchangeable.
+            matching = target_pretty == expected or ("+" not in expected and target_pretty.replace("+", " ") == expected)
+            query_word = _search_word_from_query(a.query)
+            has_query_word = any(k.casefold() in _SUPPLIER_SEARCH_KEYWORDS for k in parse_qs(a.query, keep_blank_values=True))
+            return matching and (not has_query_word or query_word == expected)
+        if source_pretty is None or target_pretty is None or target_pretty != source_pretty: return False
+        # A conflicting or ambiguous explicit query must not override the path.
+        has_query_word = any(k.casefold() in _SUPPLIER_SEARCH_KEYWORDS for k in parse_qs(a.query, keep_blank_values=True))
+        if has_query_word:
+            query_word = _search_word_from_query(a.query)
+            return bool(query_word and query_word in {source_pretty, source_pretty.replace("+", " ")})
+        return True
+    except (ValueError, TypeError): return False
+
+
+async def _next_supplier_control(page, first_url: str):
+    candidates = page.locator("a,button,[role='button']")
+    rejected_path = None
+    for i in range(await candidates.count()):
+        item = candidates.nth(i)
+        try:
+            if not await item.is_visible(): continue
+            text = re.sub(r"\s+", " ", (await item.inner_text(timeout=500) or '').strip())
+            aria = (await item.get_attribute('aria-label') or '').strip()
+            rel = (await item.get_attribute('rel') or '').strip().lower()
+            if not (re.fullmatch(r"next(?:\s+page)?\s*[→›»>]*", text, re.I) or re.fullmatch(r"next(?:\s+page)?", aria, re.I) or rel == 'next'):
+                continue
+            info = await item.evaluate(_PAGINATION_INFO)
+            if not info.get('pagination') and rel != 'next': continue
+            if info.get('disabled') or not await item.is_enabled(): continue
+            href = await item.get_attribute('href') or ''
+            if href and not _same_supplier_results_route(urljoin(page.url, href), first_url):
+                rejected_path = urlparse(urljoin(page.url, href)).path[:240] or "(no path)"
+                continue
+            return item
+        except Exception:
+            continue
+    if rejected_path is not None:
+        raise RuntimeError(f"Supplier pagination points outside the original supplier search (destination path: {rejected_path}); stopped safely")
+    return None
+
+
+def _listing_signature(rows: list[dict]) -> tuple:
+    return tuple(sorted(_profile_key(row['profile_url']) for row in rows))
+
+
+async def _advance_supplier_page(page, first_url: str) -> bool:
+    """Click a verified Next control once and require the displayed supplier cards to change."""
+    before = _listing_signature(await _supplier_result_rows(page))
+    before_url = page.url
+    next_button = await _next_supplier_control(page, first_url)
+    if next_button is None: return False
+    await next_button.click(timeout=10000)
+    try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
+    except PlaywrightTimeout: pass
+    deadline = asyncio.get_running_loop().time() + 20
+    while asyncio.get_running_loop().time() < deadline:
+        await page.wait_for_timeout(400)
+        if not _same_supplier_results_route(page.url, first_url):
+            raise RuntimeError("Supplier pagination left the original search; stopped safely")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during supplier pagination; stopped without bypassing it")
+        try: after = _listing_signature(await _supplier_result_rows(page))
+        except Exception: continue  # Navigation may temporarily replace the document.
+        if (after and after != before) or (page.url != before_url and not after): return True
+    raise RuntimeError("Supplier pagination did not produce a different identifiable result page; stopped to avoid a loop")
+
+
+async def _discovery_can_continue(campaign_id: str) -> bool:
+    campaign = db.campaign(campaign_id)
+    while campaign and campaign['state'] == 'PAUSED':
+        await asyncio.sleep(1)
+        campaign = db.campaign(campaign_id)
+    return bool(campaign and campaign['state'] != 'STOPPED')
+
+
+async def _collect_supplier_pages(page, campaign_id: str, first_url: str) -> dict | None:
+    """Collect all visible pages, preserving existing records and deduplicating profiles."""
+    existing = {_profile_key(s['profile_url']):s for s in db.suppliers(campaign_id)}
+    page_for_profile, seen_pages = {}, set()
+    index = 0
+    while True:
+        if not await _discovery_can_continue(campaign_id): return None
+        if not _same_supplier_results_route(page.url, first_url):
+            raise RuntimeError("Supplier discovery left the original search; stopped safely")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during supplier discovery; stopped without bypassing it")
+        rows = await _supplier_result_rows(page)
+        signature = _listing_signature(rows)
+        if signature in seen_pages:
+            raise RuntimeError("Repeated supplier page or unrecognizable results detected; stopped pagination to avoid a loop")
+        seen_pages.add(signature)
+        inserted = 0
+        for row in rows:
+            key = _profile_key(row['profile_url'])
+            if key in page_for_profile: continue
+            page_for_profile[key] = index
+            if key in existing: continue
+            with db.connect() as conn:
+                cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                    (campaign_id, row['name'], row['profile_url'], 'DISCOVERED', 'Supplier name/profile link discovered', db.now(), db.now()))
+                inserted += cur.rowcount
+            existing[key] = row
+        db.log(campaign_id, f"Supplier results page {index+1}: {len(rows)} verified supplier listing(s), {inserted} new; ads and unrelated links ignored.", "DISCOVERY")
+        if not await _discovery_can_continue(campaign_id): return None
+        if not await _advance_supplier_page(page, first_url):
+            db.log(campaign_id, "No supported enabled Next control was found; supplier-page discovery ended. If more pages are visible, the site layout may need updating.", "DISCOVERY")
+            break
+        index += 1
+    if not page_for_profile:
+        db.log(campaign_id, "No verifiable supplier listing cards were found. The site layout may have changed; no unrelated links were added.", "DISCOVERY", "WARNING")
+    return page_for_profile
+
+
+async def _navigate_to_supplier_page(page, first_url: str, index: int):
+    """Restore the search and replay pagination for suppliers discovered on later pages."""
+    await _safe_goto(page, first_url)
+    if await _challenge(page): raise RuntimeError("Human verification appeared while returning to supplier results")
+    for _ in range(index):
+        if not await _advance_supplier_page(page, first_url):
+            raise RuntimeError("The original supplier results page can no longer be reached")
+
+
+_RETRYABLE_SUPPLIER_STATUSES = {"DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED"}
+_PROTECTED_SUPPLIER_STATUSES = {"PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED", "SUBMISSION_UNCONFIRMED", "SUBMITTED", "SKIPPED"}
+
+
+def _choose_supplier_work(existing: list[dict], page_for_profile: dict) -> tuple[list[dict], int]:
+    """Select only reverified unique suppliers, never retrying any protected identity."""
+    protected = {_profile_key(s["profile_url"]) for s in existing if s.get("submission_timestamp") or s["status"] in _PROTECTED_SUPPLIER_STATUSES}
+    selected, selected_keys = [], set()
+    for s in existing:
+        key = _profile_key(s["profile_url"])
+        if key not in page_for_profile or key in protected or key in selected_keys: continue
+        if s["status"] not in _RETRYABLE_SUPPLIER_STATUSES or s.get("attempts", 0) >= 2: continue
+        if not _safe_public_url(s["profile_url"]) or not _profile_url(s["profile_url"]): continue
+        selected.append(s)
+        selected_keys.add(key)
+    selected.sort(key=lambda s: page_for_profile[_profile_key(s["profile_url"])])
+    finished = {_profile_key(s["profile_url"]) for s in existing
+                if s["status"] not in ("DISCOVERED", "PROFILE_OPENED")
+                and _profile_key(s["profile_url"]) not in selected_keys
+                and (_profile_key(s["profile_url"]) in page_for_profile or s.get("submission_timestamp"))}
+    return selected, len(finished)
+
+
+async def _click_and_resolve_page(page, context, locator):
+    """Click exactly once; return a popup page if one opens, otherwise the current page."""
+    previous_url = page.url
+    previous_pages = set(context.pages)
+    popup_page = None
+    try:
+        async with page.expect_popup(timeout=3500) as popup:
+            await locator.click(timeout=7000)
+        popup_page = await popup.value
+    except PlaywrightTimeout:
+        # The click already happened. Never click a second time just because no popup opened.
+        pass
+    if popup_page is None:
+        new_pages = [candidate for candidate in context.pages if candidate not in previous_pages]
+        if new_pages:
+            popup_page = new_pages[-1]
+    destination = popup_page or page
+    if destination is page and page.url != previous_url:
+        try: await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except PlaywrightTimeout: pass
+    elif popup_page:
+        try: await popup_page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except PlaywrightTimeout: pass
+    return destination
+
+
+async def _open_supplier_profile(page, context, profile_link, supplier: dict, results_url: str):
+    """Click the supplier-name link; if its script route misfires, follow that same saved profile href."""
+    clicked_page = await _click_and_resolve_page(page, context, profile_link)
+    if clicked_page.url != results_url and _is_mic(clicked_page.url) and _profile_url(clicked_page.url):
+        return clicked_page
+    profile_href = supplier.get("profile_url", "")
+    if _profile_url(profile_href) and _safe_public_url(profile_href):
+        fallback = await context.new_page()
+        try:
+            await _safe_goto(fallback, profile_href)
+            if fallback.url != results_url and _is_mic(fallback.url) and _profile_url(fallback.url):
+                return fallback
+        except Exception:
+            pass
+        try:
+            await fallback.close()
+        except Exception:
+            pass
+    return clicked_page
+
+
+def _is_exact_website_control(text: str, aria: str = "", title: str = "") -> bool:
+    return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "website" for value in (text, aria, title))
+
+
+def _is_exact_contact_us_control(text: str, aria: str = "", title: str = "") -> bool:
+    return any(re.sub(r"\s+", " ", value or "").strip().casefold() == "contact us" for value in (text, aria, title))
+
+
+async def _supplier_contact_us_tab(page):
+    """Find the exact visible Contact Us item, including JS-driven tabs without link semantics."""
+    labels = page.get_by_text(re.compile(r"^\s*Contact\s+Us\s*$", re.I))
+    matches = []
+    for i in range(min(await labels.count(), 100)):
+        label = labels.nth(i)
+        try:
+            if not await label.is_visible(): continue
+            node = label
+            controls = []
+            nav_found = False
+            footer_found = False
+            invalid_target = False
+            for _depth in range(6):
+                text = (await node.inner_text(timeout=250)).strip()
+                aria = (await node.get_attribute("aria-label") or "").strip()
+                title = (await node.get_attribute("title") or "").strip()
+                tag = (await node.evaluate("element => element.tagName.toLowerCase()")).casefold()
+                role = (await node.get_attribute("role") or "").casefold()
+                classes = (await node.get_attribute("class") or "").casefold()
+                meta = f"{classes} {role}"
+                if tag == "footer" or "footer" in meta:
+                    footer_found = True
+                    break
+                if tag == "nav" or "navigation" in meta or "tab" in meta or "menu" in meta:
+                    nav_found = True
+                if _is_exact_contact_us_control(text, aria, title):
+                    href_attr = await node.get_attribute("href") or ""
+                    href = urljoin(page.url, href_attr) if href_attr and not href_attr.lower().startswith("javascript:") else ""
+                    if href and (not _is_mic(href) or not _safe_public_url(href)):
+                        invalid_target = True
+                        break
+                    onclick = await node.get_attribute("onclick") or ""
+                    interactive = tag in ("a", "button") or role in ("tab", "button") or bool(href or onclick)
+                    if interactive:
+                        score = 1
+                        if role == "tab": score += 10
+                        if any(word in classes for word in ("tab", "nav", "menu")): score += 4
+                        if href and _host(href) == _host(page.url): score += 2
+                        if href and re.search(r"contact|company|supplier", (urlparse(href).path + " " + urlparse(href).query + " " + urlparse(href).fragment), re.I): score += 3
+                        controls.append((score, node, href))
+                parent = node.locator("xpath=..")
+                if await parent.count() == 0: break
+                node = parent
+            if footer_found or invalid_target: continue
+            if controls:
+                best = max(controls, key=lambda item: item[0])
+                matches.append((best[0] + (5 if nav_found else 0), best[1], best[2]))
+            elif nav_found:
+                # A text-only tab may use a delegated click handler on its navigation container.
+                matches.append((5, label, ""))
+        except Exception:
+            continue
+    if not matches: return None, ""
+    _score, control, href = max(matches, key=lambda item: item[0])
+    return control, href
+
+
+def _search_mode_from_hint(hint: str) -> str:
+    hint = (hint or "").casefold()
+    if "supplier" in hint: return "suppliers"
+    if "product" in hint: return "products"
+    return ""
+
+
+async def _official_website_link(page):
+    """Find the exact Website control in the Showroom row—not the adjacent MIC showroom URL."""
+    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    showroom_labels = page.get_by_text(re.compile(r"^\s*Showroom\s*:?\s*$", re.I))
+    for label_index in range(min(await showroom_labels.count(), 20)):
+        label = showroom_labels.nth(label_index)
+        try:
+            if not await label.is_visible(): continue
+            row = label
+            for _ in range(7):
+                row = row.locator("xpath=..").first
+                row_text = re.sub(r"\s+", " ", (await row.inner_text(timeout=350)).strip()).lower()
+                # Ensure we are in the actual Showroom value row, not a page-wide footer/container.
+                if "showroom" not in row_text or "website" not in row_text:
+                    continue
+                controls = row.locator("a,button,[role=button]")
+                for i in range(min(await controls.count(), 30)):
+                    control = controls.nth(i)
+                    if not await control.is_visible(): continue
+                    control_text = re.sub(r"\s+", " ", (await control.inner_text(timeout=250)).strip()).casefold()
+                    aria = (await control.get_attribute("aria-label") or "").strip().casefold()
+                    title = (await control.get_attribute("title") or "").strip().casefold()
+                    if not _is_exact_website_control(control_text, aria, title): continue
+                    raw_href = await control.get_attribute("href") or ""
+                    # Select by the exact visible Website control, never by the adjacent URL text.
+                    if raw_href:
+                        href = urljoin(page.url, raw_href)
+                        # Permit a MIC click-through URL on this exact Website control; the
+                        # navigation result is checked after clicking. Never select the adjacent
+                        # Showroom URL because its visible label is not exactly "Website".
+                        scheme = urlparse(href).scheme.lower()
+                        if scheme in ("http", "https") and not _safe_public_url(href): continue
+                        if scheme not in ("http", "https", "javascript"): continue
+                        host = _host(href)
+                        if any(x in host for x in ("facebook.com", "linkedin.com", "youtube.com", "instagram.com", "twitter.com", "alibaba.com", "globalsources.com")): continue
+                    else:
+                        href = ""
+                    return control, href
+        except Exception: continue
+    return None, ""
+
+
+def _is_external_supplier_website(url: str, mic_contact_url: str) -> bool:
+    return _safe_public_url(url) and not _is_mic(url) and _host(url) != _host(mic_contact_url)
+
+
+async def _wait_for_external_destination(page, source_url: str, timeout: int = 12000) -> bool:
+    try:
+        await page.wait_for_url(lambda current: _is_external_supplier_website(current, source_url), wait_until="domcontentloaded", timeout=timeout)
+    except PlaywrightTimeout:
+        pass
+    if _is_external_supplier_website(page.url, source_url):
+        try: await page.wait_for_load_state("networkidle", timeout=5000)
+        except PlaywrightTimeout: pass
+        return _is_external_supplier_website(page.url, source_url)
+    return False
+
+
+async def _open_external_supplier_website(page, context, control, website_href: str):
+    """Click the exact Showroom-row Website control, then resolve its final external destination."""
+    source_url = page.url
+    destination = await _click_and_resolve_page(page, context, control)
+    if await _wait_for_external_destination(destination, source_url):
+        return destination
+
+    # Some Made-in-China Website controls use a redirect.do URL that needs the contact
+    # page as Referer, session cookies, and time for its HTTP/JavaScript redirect chain.
+    # Retry only the href on the exact labeled Website control; never use the adjacent URL.
+    href = urljoin(source_url, website_href or "")
+    if website_href and _safe_public_url(href) and href.split("#", 1)[0] != source_url.split("#", 1)[0]:
+        fallback = await context.new_page()
+        try:
+            await fallback.goto(href, wait_until="domcontentloaded", timeout=45000, referer=source_url)
+            try: await fallback.wait_for_load_state("networkidle", timeout=7000)
+            except PlaywrightTimeout: pass
+            if await _wait_for_external_destination(fallback, source_url, timeout=8000):
+                return fallback
+        except Exception:
+            pass
+        try:
+            await fallback.close()
+        except Exception:
+            pass
+    return destination
+
+
+def _same_supplier_site(url: str, expected_host: str) -> bool:
+    """Accept the supplier host and its www/ordinary subdomains, not unrelated domains."""
+    host = _host(url).removeprefix("www.")
+    expected = (expected_host or "").lower().removeprefix("www.")
+    return bool(host and expected and (host == expected or host.endswith("." + expected) or expected.endswith("." + host)))
+
+
+def _contact_link_score(label: str) -> int:
+    text = re.sub(r"\s+", " ", label or "").strip().casefold()
+    if not text or any(word in text for word in ("customer support", "technical support", "careers", "recruitment", "job application", "complaint", "returns")):
+        return 0
+    scores = {
+        "contact us": 12, "contact sales": 11, "sales contact": 11,
+        "get in touch": 10, "reach us": 9, "contact": 7,
+        "inquiry": 8, "enquiry": 8, "quotation": 7, "quote": 6,
+    }
+    return max((score for phrase, score in scores.items() if phrase in text), default=0)
+
+
+async def _business_contact_link(page, expected_host: str):
+    """Find supplier-site contact navigation across anchor, button, and menu-style controls."""
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=12000)
+    except PlaywrightTimeout:
+        pass
+
+    async def scan():
+        controls = page.locator("a[href],button,[role=button],[role=menuitem]")
+        matches = []
+        for i in range(min(await controls.count(), 1000)):
+            el = controls.nth(i)
+            try:
+                if not await el.is_visible() or not await el.is_enabled(): continue
+                label = " ".join(((await el.inner_text(timeout=250)).strip(), await el.get_attribute("aria-label") or "", await el.get_attribute("title") or "", await el.get_attribute("data-label") or ""))
+                score = _contact_link_score(label)
+                if not score: continue
+                href_attr = await el.get_attribute("href") or ""
+                if href_attr and href_attr.strip() not in ("#", "/#") and not href_attr.lower().startswith(("javascript:", "mailto:", "tel:")):
+                    href = urljoin(page.url, href_attr)
+                    if not _safe_public_url(href) or _is_mic(href) or not _same_supplier_site(href, expected_host): continue
+                    score += 4
+                else:
+                    tag = (await el.evaluate("e=>e.tagName.toLowerCase()")).casefold()
+                    role = await el.get_attribute("role") or ""
+                    onclick = await el.get_attribute("onclick") or ""
+                    if tag not in ("button", "a") and role not in ("button", "menuitem") and not onclick:
+                        continue
+                matches.append((score, el))
+            except Exception:
+                continue
+        return max(matches, key=lambda item: item[0])[1] if matches else None
+
+    result = await scan()
+    if result: return result
+
+    # Some company sites put Contact Us in a collapsed navigation menu. Expand only
+    # clearly identified navigation/menu controls, then scan the newly visible items.
+    menus = page.locator("button[aria-label*='menu' i],button[title*='menu' i],[role=button][aria-label*='menu' i],nav button[aria-expanded='false'],[role=navigation] button[aria-expanded='false']")
+    for i in range(min(await menus.count(), 12)):
+        menu = menus.nth(i)
+        try:
+            if not await menu.is_visible() or not await menu.is_enabled(): continue
+            await menu.click(timeout=2500)
+            result = await scan()
+            if result: return result
+        except Exception:
+            continue
+    return None
+
+
+async def _visible_navigation_summary(page, limit: int = 25) -> str:
+    """Collect a short diagnostic list of visible navigation controls without clicking them."""
+    controls = page.locator("nav a,nav button,[role=navigation] a,[role=navigation] button,header a,header button")
+    found = []
+    for i in range(min(await controls.count(), 160)):
+        control = controls.nth(i)
+        try:
+            if not await control.is_visible(): continue
+            label = re.sub(r"\s+", " ", (await control.inner_text(timeout=150)).strip())
+            label = label or (await control.get_attribute("aria-label") or await control.get_attribute("title") or "").strip()
+            href = await control.get_attribute("href") or ""
+            if not label and not href: continue
+            item = f"{label[:70]}{(' → ' + href[:160]) if href else ''}"
+            if item not in found: found.append(item)
+            if len(found) >= limit: break
+        except Exception:
+            continue
+    return "; ".join(found)
+
+
+async def _challenge(page) -> bool:
+    try:
+        text = (await page.locator("body").inner_text(timeout=2000)).lower()
+    except Exception: return False
+    return any(token in text for token in ("verify you are human", "security verification", "enter the code", "captcha", "one-time password", "otp verification", "sign in to continue", "log in to continue", "session expired"))
+
+
+async def _save_screenshot(page, path: str, campaign_id: str, stage: str, supplier_id: int | None = None):
+    """Screenshots are diagnostics; failure to capture one must not abort supplier navigation."""
+    try:
+        await page.screenshot(path=path, full_page=False, timeout=10000)
+    except Exception as e:
+        db.log(campaign_id, f"Diagnostic screenshot failed; continuing workflow: {e}", stage, "WARNING", supplier_id)
+
+
+async def run_campaign(campaign_id: str):
+    c = db.campaign(campaign_id)
+    if not c: return
+    try:
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=not c.get("show_browser", False))
+            context = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="en-US")
+            await context.route("**/*", _guard_route)
+            page = await context.new_page()
+            Path("data").mkdir(parents=True, exist_ok=True)
+            search_term = (c.get("product") or "").strip()
+            db.log(campaign_id, f"Opening Made-in-China search for: {search_term}", "SEARCH")
+            try:
+                await _safe_goto(page, MIC)
+                await _save_screenshot(page, f"data/{campaign_id}-search.png", campaign_id, "SEARCH")
+            except Exception as e:
+                db.log(campaign_id, f"Made-in-China navigation failed: {e}", "SEARCH", "ERROR")
+                db.set_campaign_state(campaign_id, "FAILED", str(e)); await browser.close(); return
+
+            # Support both MIC landing states shown in the user's screenshots:
+            # a Products search header, or a dedicated Suppliers search screen.
+            search_fields = page.locator("input[placeholder*='keyword' i],textarea[placeholder*='keyword' i],input[aria-label*='search' i]")
+            search = None
+            search_mode = ""
+            for i in range(min(await search_fields.count(), 30)):
+                candidate = search_fields.nth(i)
+                try:
+                    if not await candidate.is_visible(): continue
+                    hint = " ".join((await candidate.get_attribute("placeholder") or "", await candidate.get_attribute("aria-label") or "", await candidate.get_attribute("name") or ""))
+                    mode = _search_mode_from_hint(hint)
+                    if mode:
+                        search, search_mode = candidate, mode
+                        break
+                except Exception: continue
+            if search is None:
+                raise RuntimeError("Could not determine whether Made-in-China opened Products search or Suppliers search; stopping safely")
+            if search_mode == "suppliers":
+                # The Suppliers tab is the intended mode for this landing variant.
+                if not await _click_exact_visible_text(page, "Suppliers"):
+                    db.log(campaign_id, "Supplier-specific search field is active; no separate Suppliers tab control was available", "SEARCH", "WARNING")
+                # A tab click can replace the search field, so reacquire it after selection.
+                refreshed = page.locator("input[placeholder*='supplier' i],textarea[placeholder*='supplier' i],input[placeholder*='keyword' i]").first
+                if await refreshed.count() and await refreshed.is_visible(): search = refreshed
+            db.log(campaign_id, f"Detected Made-in-China {search_mode} landing search; searching for {search_term}", "SEARCH")
+            await search.fill(search_term)
+            if not await _click_exact_visible_text(page, "Search"):
+                await search.press("Enter")
+            try: await page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except PlaywrightTimeout: pass
+            try: await page.wait_for_load_state("networkidle", timeout=7000)
+            except PlaywrightTimeout: pass
+            # Product-search results contain Supplier List; the dedicated supplier search can already show it.
+            if not await _click_exact_visible_text(page, "Supplier List"):
+                raise RuntimeError("Search completed, but the Supplier List tab was not found; no product advertisements were processed")
+            try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
+            except PlaywrightTimeout: pass
+            first_results_url = page.url
+            await _save_screenshot(page, f"data/{campaign_id}-supplier-results.png", campaign_id, "DISCOVERY")
+            page_for_profile = await _collect_supplier_pages(page, campaign_id, first_results_url)
+            if page_for_profile is None:
+                await context.close(); await browser.close()
+                return
+            existing = db.suppliers(campaign_id)
+            # Only process records re-verified as genuine supplier listings during this run.
+            # Previously stored records are preserved, but unmatched legacy rows are not acted on.
+            verified_ids = {s["id"] for s in existing if _profile_key(s["profile_url"]) in page_for_profile}
+            old_unverified = sum(1 for s in existing if s["id"] not in verified_ids)
+            if old_unverified:
+                db.log(campaign_id, f"{old_unverified} older record(s) were not re-identified on the current Supplier List; preserved without processing.", "DISCOVERY", "WARNING")
+            to_process, finished_count = _choose_supplier_work(existing, page_for_profile)
+            listing_page = page
+            for supplier in to_process:
+                c = db.campaign(campaign_id)
+                while c and c["state"] == "PAUSED":
+                    await asyncio.sleep(1); c = db.campaign(campaign_id)
+                if not c or c["state"] == "STOPPED": break
+                if finished_count >= c["target_count"]: break
+                sid = supplier["id"]
+                results_url = listing_page.url
+                try:
+                    profile_link = await _find_supplier_profile_link(listing_page, supplier) if _same_supplier_results_route(listing_page.url, first_results_url) else None
+                    if profile_link is None:
+                        await _navigate_to_supplier_page(listing_page, first_results_url, page_for_profile[_profile_key(supplier["profile_url"])])
+                        profile_link = await _find_supplier_profile_link(listing_page, supplier)
+                    if profile_link is None:
+                        raise RuntimeError("Supplier name/profile link could not be re-identified on its Supplier List page; no Contact Now control will be used")
+                    if not await _discovery_can_continue(campaign_id): break
+                    results_url = listing_page.url
+                    reset_route = supplier["status"] in ("WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
+                    changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
+                    if reset_route:
+                        changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", supplier_emails=[], country="")
+                    db.update_supplier(sid, **changes)
+                    db.log(campaign_id, f"Clicking supplier name/profile link for {supplier['name']}", "SUPPLIER_PROFILE", supplier_id=sid)
+                    profile_page = await _open_supplier_profile(listing_page, context, profile_link, supplier, results_url)
+                    if profile_page.url == results_url or not _is_mic(profile_page.url) or not _profile_url(profile_page.url):
+                        raise RuntimeError(f"Supplier name link and its profile URL did not open a Made-in-China supplier profile; destination: {profile_page.url}")
+                    if await _challenge(profile_page):
+                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
+                        db.log(campaign_id, "Human verification required on supplier profile", "SUPPLIER_PROFILE", "WARNING", sid); continue
+                    profile_emails = await _emails_from_page(profile_page, (c.get("reply_email", ""),))
+                    if profile_emails: db.update_supplier(sid, supplier_emails=_merge_supplier_emails(supplier.get("supplier_emails", []), profile_emails))
+                    await _save_screenshot(profile_page, f"data/{campaign_id}-supplier-{sid}-mic-profile.png", campaign_id, "SUPPLIER_PROFILE", sid)
+                    contact_tab, contact_tab_href = await _supplier_contact_us_tab(profile_page)
+                    if contact_tab is None:
+                        raise RuntimeError("Exact Contact Us tab was not found in the supplier profile navigation; Contact Now was not used")
+                    db.log(campaign_id, f"Clicking Contact Us tab on {supplier['name']} supplier profile (href: {contact_tab_href or '(tab control)'})", "MIC_CONTACT_US", supplier_id=sid)
+                    contact_page = await _click_and_resolve_page(profile_page, context, contact_tab)
+                    if not _is_mic(contact_page.url):
+                        raise RuntimeError(f"Supplier profile Contact Us tab left the Made-in-China supplier pages unexpectedly: {contact_page.url}")
+                    if await _challenge(contact_page):
+                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
+                        db.log(campaign_id, "Human verification required on supplier Contact Us page", "MIC_CONTACT_US", "WARNING", sid); continue
+                    contact_url = contact_page.url
+                    await _save_screenshot(contact_page, f"data/{campaign_id}-supplier-{sid}-mic-contact.png", campaign_id, "MIC_CONTACT_US", sid)
+                    profile_text = ""
+                    try: profile_text = await contact_page.locator("body").inner_text(timeout=2500)
+                    except Exception: pass
+                    public_email = _public_email(profile_text, (c.get("reply_email", ""),))
+                    supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), await _emails_from_page(contact_page, (c.get("reply_email", ""),)))
+                    country_match = re.search(r"(?im)(?:country(?:\s*/\s*region)?|location)\s*[:：]\s*([A-Za-z][A-Za-z .-]{1,45})", profile_text)
+                    supplier_country = country_match.group(1).strip()[:100] if country_match else ""
+                    contact_details = _extract_contact_details(profile_text)
+                    if public_email: contact_details["email"] = public_email
+                    if supplier_emails: contact_details["email_addresses"] = [item["email"] for item in supplier_emails]
+                    if supplier_country: contact_details["country"] = supplier_country
+                    db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email,
+                                       supplier_emails=supplier_emails, country=supplier_country, contact_details=contact_details, stage="Supplier Contact Us tab opened")
+                    db.log(campaign_id, f"Supplier profile Contact Us page opened; captured {len(supplier_emails)} public email address(es) and {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
+                    website_control, website_href = await _official_website_link(contact_page)
+                    if website_control is None:
+                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, stage="External Website link not found")
+                        db.log(campaign_id, "Exact Website link was not found in the Showroom row on the supplier profile's Contact Us page", "WEBSITE", "WARNING", sid)
+                        continue
+                    website_page = await _open_external_supplier_website(contact_page, context, website_control, website_href)
+                    website = website_page.url
+                    if not _is_external_supplier_website(website, contact_url):
+                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, website_url="", stage="Website link did not resolve externally")
+                        db.log(campaign_id, f"Clicked the exact Showroom-row Website control, but it did not resolve to an external supplier domain. Final URL: {website}; control href: {website_href or '(none)'}", "WEBSITE", "WARNING", sid)
+                        continue
+                    if not _safe_public_url(website): raise RuntimeError("Website link did not resolve to a safe public HTTP(S) website")
+                    if await _challenge(website_page):
+                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", website_url=website, error="Human verification challenge detected on supplier website.", stage="Verification required")
+                        db.log(campaign_id, "Human verification required on supplier website", "WEBSITE", "WARNING", sid); continue
+                    duplicate = next((other for other in db.suppliers(campaign_id) if other["id"] != sid and other["website_url"] and _host(other["website_url"]) == _host(website) and (other.get("submission_timestamp") or other["status"] in ("INQUIRY_FORM_FOUND", "PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED", "READY_FOR_SUBMISSION", "SUBMISSION_UNCONFIRMED", "SUBMITTED"))), None)
+                    if duplicate:
+                        db.update_supplier(sid, status="SKIPPED", website_url=website, contact_page_url=contact_url, error=f"Duplicate official website already recorded for supplier #{duplicate['id']}", stage="Duplicate supplier skipped")
+                        db.log(campaign_id, f"Duplicate website; skipping outreach because supplier record #{duplicate['id']} already has an inquiry", "DEDUPLICATION", "WARNING", sid)
+                        continue
+                    homepage_emails = await _emails_from_page(website_page, (c.get("reply_email", ""),))
+                    supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), homepage_emails)
+                    db.update_supplier(sid, status="WEBSITE_FOUND", website_url=website, contact_page_url=contact_url, supplier_emails=supplier_emails, stage="External supplier website opened")
+                    db.log(campaign_id, f"Clicked the labeled Website link and opened external site: {website}; captured {len(homepage_emails)} additional public email address(es)", "WEBSITE", supplier_id=sid)
+                    homepage = website_page.url
+                    if _is_mic(homepage): raise RuntimeError("Supplier website redirected back to Made-in-China")
+                    await _save_screenshot(website_page, f"data/{campaign_id}-supplier-{sid}-official-home.png", campaign_id, "WEBSITE", sid)
+                    business_link = await _business_contact_link(website_page, _host(homepage))
+                    if business_link:
+                        link_label = " ".join(((await business_link.inner_text(timeout=300)).strip(), await business_link.get_attribute("aria-label") or "", await business_link.get_attribute("title") or "")).strip()
+                        db.log(campaign_id, f"Found supplier-site contact navigation control: {link_label or '(labeled control)'}", "OFFICIAL_CONTACT", supplier_id=sid)
+                        form_page = await _click_and_resolve_page(website_page, context, business_link)
+                        if _is_mic(form_page.url) or not _same_supplier_site(form_page.url, _host(homepage)):
+                            raise RuntimeError(f"Supplier Contact Us navigation left the supplier's official website domain: {form_page.url}")
+                        contact_form_url = form_page.url
+                        db.update_supplier(sid, inquiry_form_url=contact_form_url)
+                        db.log(campaign_id, f"Clicked the official site's Contact Us / inquiry navigation: {contact_form_url}", "OFFICIAL_CONTACT", supplier_id=sid)
+                    else:
+                        nav_summary = await _visible_navigation_summary(website_page)
+                        error_detail = "No visible same-site Contact Us, contact, get-in-touch, inquiry, enquiry, or quote navigation control was identified"
+                        db.update_supplier(sid, status="FORM_NOT_FOUND", website_url=website, contact_page_url=contact_url, stage="Official Contact Us link not found", error=error_detail)
+                        db.log(campaign_id, f"No qualifying supplier-site contact navigation was found; no unrelated form was used. Visible nav controls: {nav_summary or '(none detected)'}", "OFFICIAL_CONTACT", "WARNING", sid)
+                        continue
+                    if await _challenge(form_page):
+                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", website_url=website, contact_page_url=contact_url, inquiry_form_url=contact_form_url, error="Human verification challenge detected on contact page.", stage="Verification required")
+                        db.log(campaign_id, "Human verification required on official Contact Us page", "FORM", "WARNING", sid); continue
+                    form_emails = await _emails_from_page(form_page, (c.get("reply_email", ""),))
+                    supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), form_emails)
+                    db.update_supplier(sid, supplier_emails=supplier_emails)
+                    if form_emails:
+                        db.log(campaign_id, f"Captured {len(form_emails)} additional public email address(es) from the supplier Contact Us page", "CONTACT_EMAILS", supplier_id=sid)
+                    detection = await InquiryFormDetector().detect(form_page, c)
+                    form_map = detection["fields"]
+                    detection_status = detection["status"]
+                    diag = detection.get("diagnostics", {})
+                    diag_summary = json.dumps(diag, ensure_ascii=False, separators=(",", ":"))
+                    candidate = (form_map.get("__form__") or {}).get("score") is not None
+                    stage_by_status = {
+                        "INQUIRY_FORM_FOUND": "Official inquiry form found and validated for preparation",
+                        "FORM_FOUND_FIELD_MAPPING_INCOMPLETE": "Form found; required field mapping incomplete",
+                        "FORM_FOUND_NEEDS_REVIEW": "Form candidate found; confidence requires review",
+                        "FORM_FOUND_VALIDATION_FAILED": "Form candidate found; browser validation failed",
+                        "FORM_FOUND_DESTINATION_UNVERIFIED": "Form found; submission destination requires review",
+                        "FORM_INACCESSIBLE": "Potential embedded form is inaccessible",
+                        "FORM_NOT_FOUND": "No likely official inquiry form found",
+                    }
+                    db.update_supplier(sid, website_url=website, contact_page_url=contact_url, inquiry_form_url=contact_form_url,
+                                       form_map=form_map, status=detection_status, stage=stage_by_status.get(detection_status, detection_status),
+                                       error=detection["summary"][:600])
+                    level = "INFO" if candidate else "WARNING"
+                    db.log(campaign_id, f"Form detector status={detection_status}; {detection['summary']} Diagnostics: {diag_summary}",
+                           "FORM", level, sid)
+                    if candidate:
+                        await _save_screenshot(form_page, f"data/{campaign_id}-supplier-{sid}-inquiry-form.png", campaign_id, "FORM", sid)
+                    if detection_status == "INQUIRY_FORM_FOUND" and db.campaign(campaign_id).get("auto_submit_authorized"):
+                        await automatic_submit_supplier(sid)
+                except Exception as e:
+                    current = db.get_supplier(sid)
+                    if current and current["status"] not in ("HUMAN_VERIFICATION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "SKIPPED", "SUBMITTED", "SUBMISSION_UNCONFIRMED", "MANUAL_ACTION_REQUIRED"):
+                        db.update_supplier(sid, status="FAILED", error=str(e)[:600], stage="Processing failed")
+                    db.log(campaign_id, f"Supplier processing error: {e}", "ERROR", "ERROR", sid)
+                finally:
+                    current = db.get_supplier(sid)
+                    if current:
+                        db.update_supplier(sid, processed_at=db.now())
+                        if current["status"] not in ("DISCOVERED", "PROFILE_OPENED"): finished_count += 1
+                    # Keep the Supplier List visible for the next supplier, closing only auxiliary pages.
+                    for extra_page in list(context.pages):
+                        if extra_page is not listing_page:
+                            try: await extra_page.close()
+                            except Exception: pass
+                    if listing_page.url != results_url:
+                        try: await _safe_goto(listing_page, results_url)
+                        except Exception as restore_error:
+                            db.log(campaign_id, f"Could not restore Supplier List after {supplier['name']}: {restore_error}", "RECOVERY", "ERROR", sid)
+            await context.close(); await browser.close()
+            c = db.campaign(campaign_id)
+            if c and c["state"] not in ("STOPPED", "PAUSED"):
+                db.set_campaign_state(campaign_id, "COMPLETED", "")
+                db.log(campaign_id, "Supplier processing finished. Review confirmation evidence and any records requiring attention.", "COMPLETE")
+    except Exception as e:
+        try:
+            if 'browser' in locals(): await browser.close()
+        except Exception: pass
+        db.log(campaign_id, f"Automation worker failed: {e}", "ENGINE", "ERROR")
+        db.set_campaign_state(campaign_id, "FAILED", str(e))
+
+
+_PREPARED_SESSIONS: dict[int, dict] = {}
+_PREPARED_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _prepared_lock(supplier_id: int) -> asyncio.Lock:
+    return _PREPARED_LOCKS.setdefault(supplier_id, asyncio.Lock())
+
+
+def campaign_has_review_activity(campaign_id: str, supplier_ids: list[int]) -> bool:
+    """Prevent campaign edits while a review window or supplier operation is active."""
+    return (any(session.get("campaign_id") == campaign_id for session in _PREPARED_SESSIONS.values()) or
+            any(_PREPARED_LOCKS.get(sid) and _PREPARED_LOCKS[sid].locked() for sid in supplier_ids))
+
+
+async def _close_prepared_session(supplier_id: int):
+    session = _PREPARED_SESSIONS.pop(supplier_id, None)
+    if not session: return
+    try: await session["browser"].close()
+    except Exception: pass
+    try: await session["playwright"].stop()
+    except Exception: pass
+
+
+async def close_all_prepared_sessions():
+    for supplier_id in list(_PREPARED_SESSIONS):
+        await _close_prepared_session(supplier_id)
+
+
+async def close_prepared_sessions_for_campaign(campaign_id: str):
+    for supplier_id, session in list(_PREPARED_SESSIONS.items()):
+        if session.get("campaign_id") == campaign_id:
+            await _close_prepared_session(supplier_id)
+
+
+def _prepared_session_is_open(session: dict | None) -> bool:
+    if not session: return False
+    try: return session["browser"].is_connected() and not session["page"].is_closed()
+    except Exception: return False
+
+
+async def _bring_prepared_session_to_front(supplier_id: int) -> bool:
+    session = _PREPARED_SESSIONS.get(supplier_id)
+    if not _prepared_session_is_open(session): return False
+    try:
+        await session["page"].bring_to_front()
+        return _prepared_session_is_open(session)
+    except Exception:
+        # A window-manager focus failure must not destroy a still-live review session.
+        return _prepared_session_is_open(session)
+
+
+async def close_prepared_one(supplier_id: int):
+    """Close a user's prepared review window without sending and restore eligibility to prepare again."""
+    lock = _prepared_lock(supplier_id)
+    async with lock:
+        supplier = db.get_supplier(supplier_id)
+        if not supplier: raise ValueError("Supplier record not found")
+        if supplier["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+            raise ValueError("Supplier does not have an open review session")
+        meta = (supplier.get("form_map") or {}).get("__form__", {})
+        restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        await _close_prepared_session(supplier_id)
+        db.update_supplier(supplier_id, status=restored, stage="Review browser closed by user; no inquiry was sent", error=supplier.get("error") or "")
+        db.log(supplier["campaign_id"], "User closed the prepared review browser; no inquiry was sent.", "PREPARE", supplier_id=supplier_id)
+        return db.get_supplier(supplier_id)
+
+
+async def prepare_one(supplier_id: int, *, automatic: bool = False):
+    """Prepare verified values for a manual review or authorized automatic send."""
+    async with _prepared_lock(supplier_id):
+        return await _prepare_one_locked(supplier_id, automatic=automatic)
+
+
+async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
+    s = db.get_supplier(supplier_id)
+    if not s: raise ValueError("Supplier record not found")
+    if s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+        session = _PREPARED_SESSIONS.get(supplier_id)
+        if await _bring_prepared_session_to_front(supplier_id): return s
+        if session: await _close_prepared_session(supplier_id)
+        meta = (s.get("form_map") or {}).get("__form__", {})
+        restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        db.update_supplier(supplier_id, status=restored, stage="Review browser session ended; prepare again if eligible")
+        s = db.get_supplier(supplier_id)
+    if s["status"] not in ("INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "MANUAL_ACTION_REQUIRED"):
+        raise ValueError(f"Supplier form is not eligible for preparation (status: {s['status']})")
+    c = db.campaign(s["campaign_id"])
+    if not c: raise ValueError("Campaign not found")
+    if automatic:
+        if not c.get("auto_submit_authorized") or not c.get("submission_authorized") or c.get("state") != "RUNNING":
+            raise PermissionError("Automatic sending is not authorized for an active campaign")
+    elif not c.get("show_browser"):
+        raise ValueError("Visible browser mode must be enabled in the campaign before preparing supplier contact details")
+    fields = _refresh_saved_form_values(s["form_map"] or {}, c)
+    meta = fields.get("__form__", {})
+    if meta.get("conventional") is not True:
+        raise ValueError("The inquiry form has no conventional form wrapper; preparation is blocked")
+    if not meta.get("destination_safe_public_http") or not meta.get("destination_same_origin"):
+        raise ValueError("The form destination is external, unsafe, or unverified; preparation is blocked")
+    if not s.get("inquiry_form_url") or not _safe_public_url(s["inquiry_form_url"]):
+        raise ValueError("The supplier Contact Us form URL is not a safe public HTTP(S) URL")
+    if await _bring_prepared_session_to_front(supplier_id):
+        return db.get_supplier(supplier_id)
+    if supplier_id in _PREPARED_SESSIONS:
+        await _close_prepared_session(supplier_id)
+    db.update_supplier(supplier_id, stage="Opening visible supplier form for preparation", error="")
+    pw = browser = page = None
+    try:
+        pw = await async_playwright().start()
+        browser = await pw.chromium.launch(headless=not c.get("show_browser", False) if automatic else False)
+        context = await browser.new_context()
+        if automatic:
+            async def restrict_auto_route(route): await _guard_automatic_route(route, s["inquiry_form_url"])
+            await context.route("**/*", restrict_auto_route)
+        else:
+            await context.route("**/*", _guard_route)
+        page = await context.new_page()
+        await _safe_goto(page, s["inquiry_form_url"])
+        if await _challenge(page):
+            raise RuntimeError("Human verification is required; preparation stopped without bypassing it")
+        expected_url = meta.get("frame_url") or page.url
+        frame_name = meta.get("frame_name") or ""
+        frame = next((candidate for candidate in page.frames if candidate.url == expected_url and (not frame_name or candidate.name == frame_name)), None)
+        if frame is None:
+            expected = urlparse(expected_url)
+            frame = next((candidate for candidate in page.frames if _same_supplier_site(candidate.url, _host(s["website_url"])) and
+                          urlparse(candidate.url).path == expected.path), None)
+        if frame is None and _same_supplier_site(expected_url, _host(s["website_url"])):
+            frame = page.main_frame
+        if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
+            raise RuntimeError("The saved inquiry form frame is unavailable or not on the verified supplier site")
+        selector = meta.get("form_selector") or ""
+        if not selector: raise RuntimeError("Saved record has no scoped supplier inquiry form")
+        form_index = int(meta.get("form_index", 0))
+        form = frame.locator(selector).nth(form_index) if selector == "form" else frame.locator(selector).first
+        if not await form.count() or not await form.is_visible(): raise RuntimeError("The saved supplier inquiry form is no longer visible")
+        if _host(page.url) != _host(s["website_url"]): raise RuntimeError("Supplier page redirected to a different host; preparation stopped")
+        live_action = await form.get_attribute("action") or frame.url
+        live_destination = urljoin(frame.url, live_action)
+        saved_destination = meta.get("destination_url") or ""
+        if not _safe_public_url(live_destination) or _host(live_destination) != _host(s["website_url"]):
+            raise RuntimeError("The live form action is external or unsafe; preparation stopped")
+        if saved_destination and not meta.get("destination_from_button") and urlparse(live_destination)._replace(fragment="").geturl() != urlparse(saved_destination)._replace(fragment="").geturl():
+            raise RuntimeError("The form action changed since detection; preparation stopped for destination review")
+        prepared_values = {}
+        errors = []
+        for role, info in fields.items():
+            if role.startswith("__") or not info.get("selector"): continue
+            value = info.get("value", "")
+            if not value:
+                prepared_values[role] = ""
+                continue
+            locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
+            try:
+                if not await locator.count() or not await locator.is_visible() or not await locator.is_enabled():
+                    errors.append(f"{role}: mapped control is not currently visible and enabled")
+                    continue
+                if info.get("type") == "select": await locator.select_option(label=value, timeout=3000)
+                else: await locator.fill(value, timeout=3000)
+                live_value = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                if live_value != value: errors.append(f"{role}: live field did not match the campaign value")
+                else: prepared_values[role] = live_value
+            except Exception as exc:
+                errors.append(f"{role}: could not fill the mapped control ({type(exc).__name__})")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during preparation; stopped for a person")
+        if errors: raise RuntimeError("Some confidently mapped fields could not be verified: " + "; ".join(errors[:8]))
+        _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
+                                           "form":form,"meta":meta,"fields":fields,"prepared_values":prepared_values,
+                                           "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"baseline_text":(await page.locator("body").inner_text(timeout=3000)).lower()}
+        prepared_status = "PREPARED_FOR_REVIEW"
+        meta.pop("review_restore_status", None)
+        meta["detected_status"] = "INQUIRY_FORM_FOUND" if s["status"] == "MANUAL_ACTION_REQUIRED" else s["status"]
+        meta["prepared_at"] = db.now()
+        meta["prepared_values"] = prepared_values
+        stage = "Prepared for authorized automatic validation" if automatic else "Prepared in visible browser; stays open until you close it or approve sending"
+        db.update_supplier(supplier_id, form_map=fields, status=prepared_status, stage=stage, error="")
+        db.log(c["id"], "Campaign-specific values filled; no Send control has been clicked." if automatic else "Campaign-specific contact and inquiry values were filled in the visible supplier form. The browser remains open for review; no Send control was clicked.", "PREPARE", supplier_id=supplier_id)
+        return db.get_supplier(supplier_id)
+    except Exception as exc:
+        status = "HUMAN_VERIFICATION_REQUIRED" if "verification" in str(exc).lower() else s["status"]
+        review_session = {"playwright":pw,"browser":browser,"context":locals().get("context"),"page":page,"campaign_id":c["id"],"review_only":True}
+        if not automatic and _prepared_session_is_open(review_session):
+            # Keep the window available for inspection, but never allow this incomplete session to submit.
+            meta["review_restore_status"] = status
+            _PREPARED_SESSIONS[supplier_id] = review_session
+            db.update_supplier(supplier_id, form_map=fields, status="PREPARATION_NEEDS_REVIEW", error=str(exc)[:600], stage="Preparation stopped; browser remains open for inspection, sending blocked")
+            db.log(c["id"], f"Form preparation stopped; browser left open for inspection and sending blocked: {exc}", "PREPARE", "WARNING", supplier_id)
+            return db.get_supplier(supplier_id)
+        _PREPARED_SESSIONS.pop(supplier_id, None)
+        if browser:
+            try: await browser.close()
+            except Exception: pass
+        if pw:
+            try: await pw.stop()
+            except Exception: pass
+        db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Preparation stopped; review browser is unavailable")
+        db.log(c["id"], f"Form preparation stopped: {exc}", "PREPARE", "WARNING", supplier_id)
+        raise
+
+
+async def submit_one(supplier_id: int, *, automatic: bool = False):
+    """Recheck a prepared form, claim and click at most once, and never auto-retry."""
+    s = db.get_supplier(supplier_id)
+    if not s: raise ValueError("Supplier record not found")
+    c = db.campaign(s["campaign_id"])
+    if not c or not c["submission_authorized"]: raise PermissionError("Campaign-level external submission authorization is not enabled")
+    if automatic and (not c.get("auto_submit_authorized") or c.get("state") != "RUNNING"):
+        raise PermissionError("Automatic sending is not authorized for an active campaign")
+    if s["status"] != "PREPARED_FOR_REVIEW":
+        raise ValueError(f"Supplier must be prepared and reviewed before sending (status: {s['status']}); submissions are never retried")
+    reviewed_meta = (s.get("form_map") or {}).get("__form__", {})
+    if reviewed_meta.get("detected_status") != "INQUIRY_FORM_FOUND" or reviewed_meta.get("validation_errors") or reviewed_meta.get("missing_fields") or reviewed_meta.get("required_unmapped_fields"):
+        raise ValueError("The detected form is not send-ready; unresolved mappings, required values, or validation issues remain")
+    lock = _prepared_lock(supplier_id)
+    async with lock:
+        session = _PREPARED_SESSIONS.get(supplier_id)
+        if not session or session.get("review_only") or not _prepared_session_is_open(session):
+            raise ValueError("A live visible prepared browser session is required before approving a send; re-prepare the form")
+        page, frame, form, meta, fields = session["page"], session["frame"], session["form"], session["meta"], session["fields"]
+        clicked = False
+        try:
+            if await _challenge(page): raise RuntimeError("Human verification challenge appeared; no send was attempted")
+            if not await form.count() or not await form.is_visible(): raise RuntimeError("Prepared inquiry form is no longer visible")
+            if _host(page.url) != session["supplier_host"] or not _same_supplier_site(frame.url, session["supplier_host"]):
+                raise RuntimeError("The live supplier page or form frame changed host; sending stopped")
+            live_action = await form.get_attribute("action") or frame.url
+            live_destination = urljoin(frame.url, live_action)
+            if meta.get("destination_safe_public_http") is not True or meta.get("destination_same_origin") is not True:
+                raise RuntimeError("The reviewed destination is not verified safe and same-origin")
+            if not _safe_public_url(live_destination) or _host(live_destination) != session["supplier_host"] or (automatic and not _same_origin(live_destination, page.url)):
+                raise RuntimeError("The live form action is external or unsafe; sending stopped")
+            if not meta.get("destination_from_button") and urlparse(live_destination)._replace(fragment="").geturl() != urlparse(meta.get("destination_url", ""))._replace(fragment="").geturl():
+                raise RuntimeError("The live form destination changed after review; sending stopped")
+            if meta.get("required_unmapped_fields"):
+                raise RuntimeError("Required fields remain unmapped or lack verified campaign values: " + "; ".join(meta["required_unmapped_fields"][:8]))
+            if meta.get("missing_fields"):
+                raise RuntimeError("Required inquiry values are missing or unverified: " + ", ".join(meta["missing_fields"]))
+            for role, info in fields.items():
+                if role.startswith("__") or not info.get("selector"): continue
+                expected = session["prepared_values"].get(role, "")
+                locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
+                if not await locator.count() or not await locator.is_visible():
+                    if info.get("required"): raise RuntimeError(f"Required {role} field is no longer visible")
+                    continue
+                try:
+                    value = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                except Exception: value = ""
+                if value != expected: raise RuntimeError(f"The reviewed {role} field changed after preparation; review again before sending")
+            invalid = form.locator(":invalid")
+            if await invalid.count(): raise RuntimeError(f"The live form still has {await invalid.count()} required or invalid fields; nothing was sent")
+            if not fields.get("email", {}).get("value") or not c.get("email_verified"):
+                raise RuntimeError("A verified sourcing-company reply email is required before sending")
+            if not meta.get("submit_supported") or not meta.get("submit_button_enabled"):
+                raise RuntimeError("No supported, enabled inquiry submit control was validated")
+            target_label = (meta.get("submit_label") or "").strip().casefold()
+            button_selector = meta.get("submit_button_selector") or ""
+            button_index = int(meta.get("submit_button_index", -1))
+            if not button_selector or button_index < 0: raise RuntimeError("The detector did not save a unique scoped Send/Submit control")
+            submit = form.locator(button_selector).nth(button_index)
+            if not await submit.count() or not await submit.is_visible() or not await submit.is_enabled():
+                raise RuntimeError("The reviewed Send/Submit control is no longer available and enabled")
+            tag = await submit.evaluate("e=>e.tagName.toLowerCase()")
+            typ = (await submit.get_attribute("type") or "").lower()
+            if not ((tag == "button" and typ in ("", "submit")) or (tag == "input" and typ == "submit")):
+                raise RuntimeError("The reviewed control is no longer a supported native submit button")
+            label = ((await submit.inner_text(timeout=200)) if tag == "button" else (await submit.get_attribute("value") or ""))
+            label = (label or await submit.get_attribute("aria-label") or "").strip().casefold()
+            if not target_label or label != target_label: raise RuntimeError("The Send/Submit control label changed after review")
+            button_action = await submit.get_attribute("formaction") or ""
+            if button_action:
+                button_destination = urljoin(frame.url, button_action)
+                if not _safe_public_url(button_destination) or _host(button_destination) != session["supplier_host"] or (automatic and not _same_origin(button_destination, page.url)):
+                    raise RuntimeError("The Send control now targets an external or unsafe destination")
+                if urlparse(button_destination)._replace(fragment="").geturl() != urlparse(meta.get("destination_url", ""))._replace(fragment="").geturl():
+                    raise RuntimeError("The Send control destination changed after review")
+            before_text = session["baseline_text"]
+            # Durably claim immediately before the irreversible click. A crash after this point
+            # is conservatively unconfirmed and cannot be retried automatically.
+            with db.connect() as conn:
+                condition = " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND c.submission_authorized=1 AND c.auto_submit_authorized=1)" if automatic else " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.submission_authorized=1)"
+                cur = conn.execute("UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=?,stage='Send attempted; outcome not yet known',updated_at=? WHERE id=? AND status='PREPARED_FOR_REVIEW' AND COALESCE(submission_timestamp,'')=''" + condition, (db.now(), db.now(), supplier_id))
+                if cur.rowcount != 1: raise ValueError("Campaign stopped or authorization changed, or supplier was already attempted; no click was made")
+            clicked = True
+            await submit.click(timeout=7000)
+            try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
+            except PlaywrightTimeout: pass
+            await page.wait_for_timeout(1500)
+            text = (await page.locator("body").inner_text(timeout=3000)).lower()
+            markers = ("your inquiry has been successfully submitted", "your message has been successfully submitted", "inquiry has been sent", "message has been sent", "thank you for your inquiry", "thank you for your message")
+            marker = next((item for item in markers if item in text and item not in before_text), "")
+            success = bool(marker)
+            confirmation = f"New visible supplier-site confirmation: {marker}" if success else "One submit click was attempted but no new unambiguous success indicator was observed; delivery remains unconfirmed. Do not retry."
+            if success:
+                try:
+                    Path("data").mkdir(parents=True, exist_ok=True)
+                    await page.screenshot(path=f"data/{c['id']}-supplier-{supplier_id}-confirmation.png", full_page=True, timeout=10000)
+                except Exception as screenshot_error:
+                    db.log(c["id"], f"Confirmation text was observed, but the screenshot could not be saved: {screenshot_error}", "VERIFY", "WARNING", supplier_id)
+            db.update_supplier(supplier_id, status="SUBMITTED" if success else "SUBMISSION_UNCONFIRMED", submission_confirmation=confirmation, stage="Supplier-site confirmation observed" if success else "Submission unconfirmed")
+            db.log(c["id"], confirmation, "VERIFY", "INFO" if success else "WARNING", supplier_id)
+            await _close_prepared_session(supplier_id)
+        except Exception as exc:
+            current = db.get_supplier(supplier_id)
+            if clicked or current.get("submission_timestamp"):
+                db.update_supplier(supplier_id, status="SUBMISSION_UNCONFIRMED", error=str(exc)[:600], stage="Send outcome requires manual review")
+                db.log(c["id"], f"Post-approval send outcome requires manual review; it will not be retried: {exc}", "SUBMIT", "ERROR", supplier_id)
+                await _close_prepared_session(supplier_id)
+            else:
+                # No click occurred, so it is safe to require a fresh prepare/review; never silently send on retry.
+                restore_status = "MANUAL_ACTION_REQUIRED" if automatic else (meta.get("detected_status") or "INQUIRY_FORM_FOUND")
+                db.update_supplier(supplier_id, status=restore_status, submission_timestamp="", error=str(exc)[:600], stage="Send checks stopped before click; manual attention required" if automatic else "Approval checks failed before click; review and prepare again")
+                db.log(c["id"], f"Send checks stopped before any submit click; no inquiry was sent: {exc}", "SUBMIT", "WARNING", supplier_id)
+                await _close_prepared_session(supplier_id)
+        return db.get_supplier(supplier_id)
+
+
+async def _wait_for_auto_campaign(campaign_id: str) -> bool:
+    """Pause at safe checkpoints; stopping or withdrawing authorization prevents a click."""
+    campaign = db.campaign(campaign_id)
+    while campaign and campaign["state"] == "PAUSED" and campaign.get("auto_submit_authorized"):
+        await asyncio.sleep(1)
+        campaign = db.campaign(campaign_id)
+    return bool(campaign and campaign["state"] == "RUNNING" and campaign.get("submission_authorized") and campaign.get("auto_submit_authorized"))
+
+
+async def automatic_submit_supplier(supplier_id: int):
+    """Process one eligible supplier only under explicit campaign auto-send authorization."""
+    supplier = db.get_supplier(supplier_id)
+    if not supplier or supplier["status"] != "INQUIRY_FORM_FOUND" or supplier.get("submission_timestamp"):
+        return supplier
+    campaign_id = supplier["campaign_id"]
+    if not await _wait_for_auto_campaign(campaign_id): return supplier
+    try:
+        prepared = await prepare_one(supplier_id, automatic=True)
+        if prepared["status"] != "PREPARED_FOR_REVIEW":
+            raise RuntimeError("The form could not be prepared for automatic submission")
+        if not await _wait_for_auto_campaign(campaign_id):
+            await _close_prepared_session(supplier_id)
+            db.update_supplier(supplier_id, status="INQUIRY_FORM_FOUND", stage="Campaign stopped before send; no inquiry sent")
+            return db.get_supplier(supplier_id)
+        return await submit_one(supplier_id, automatic=True)
+    except Exception as exc:
+        current = db.get_supplier(supplier_id)
+        if current and current["status"] not in ("SUBMITTED", "SUBMISSION_UNCONFIRMED") and not current.get("submission_timestamp"):
+            await _close_prepared_session(supplier_id)
+            status = "HUMAN_VERIFICATION_REQUIRED" if current["status"] == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
+            db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Automatic preparation stopped; manual attention required")
+            db.log(campaign_id, f"Automatic preparation stopped before sending; manual attention required: {exc}", "AUTO_SEND", "WARNING", supplier_id)
+        return db.get_supplier(supplier_id)
