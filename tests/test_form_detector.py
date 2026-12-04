@@ -125,6 +125,7 @@ class FormDetectorTests(unittest.TestCase):
         result = asyncio.run(InquiryFormDetector(timeout_seconds=1, retry_interval=0.25).detect(page, campaign()))
         self.assertEqual(result["status"], "INQUIRY_FORM_FOUND")
         self.assertEqual(result["fields"]["message"]["label"], "Pls type your need as specific as possible(*)")
+        self.assertEqual(result["fields"]["message"]["value"], campaign()["inquiry_message"])
         self.assertEqual(result["fields"]["__form__"]["score"], 100)
 
     def test_detected_form_without_message_mapping_gets_incomplete_status(self):
@@ -148,6 +149,12 @@ class FormDetectorTests(unittest.TestCase):
         result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, frame), campaign()))
         self.assertEqual(result["status"], "FORM_FOUND_FIELD_MAPPING_INCOMPLETE")
         self.assertIn("Service of Interest", result["fields"]["__form__"]["required_unmapped_fields"])
+
+    def test_explicit_campaign_phone_is_mapped_without_a_ui_verification_checkbox(self):
+        url = "https://vendor.example/contact"
+        campaign_data = campaign(); campaign_data.update(phone="+1 404 555 0100", phone_verified=True)
+        result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, _FakeFrame(url, [snapshot_with(contact_candidate(url))])), campaign_data))
+        self.assertEqual(result["fields"]["phone"]["value"], "+1 404 555 0100")
 
     def test_unverified_campaign_email_is_never_prepared_into_supplier_field(self):
         url = "https://vendor.example/contact"

@@ -6,8 +6,8 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from app import db
-from app.main import CampaignIn, create_campaign, events
-from app.engine import _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, prepare_one, submit_one
+from app.main import TASKS, CampaignIn, create_campaign, events, get_campaign, worker_active
+from app.engine import _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, prepare_one, submit_one
 
 
 class _EmailPage:
@@ -65,6 +65,24 @@ class CoreTests(unittest.TestCase):
         self.assertFalse(_safe_public_url("http://localhost/"))
         self.assertFalse(_safe_public_url("file:///etc/passwd"))
         self.assertTrue(_safe_public_url("https://vendor.example/contact"))
+
+    def test_campaign_detail_reports_worker_still_active_for_delete_wait_state(self):
+        class RunningTask:
+            def done(self): return False
+        TASKS["c1"] = RunningTask()
+        try:
+            self.assertTrue(worker_active("c1"))
+            self.assertTrue(get_campaign("c1")["worker_active"])
+        finally:
+            TASKS.pop("c1", None)
+
+    def test_new_campaign_form_keeps_phone_but_removes_requested_fields_and_phone_checkbox(self):
+        html = (Path(__file__).resolve().parents[1] / "app" / "static" / "index.html").read_text()
+        self.assertIn('name="phone"', html)
+        self.assertNotIn('name="phone_verified"', html)
+        for removed in ("specs", "location", "moq", "requirements", "purchasing_info"):
+            with self.subTest(removed=removed):
+                self.assertNotIn(f'name="{removed}"', html)
 
     def test_homepage_search_mode_detection(self):
         self.assertEqual(_search_mode_from_hint("Enter a keyword to search products"), "products")
@@ -144,18 +162,34 @@ Unlabeled marketing copy that must not be treated as contact data."""
         self.assertEqual(saved["region"], "Georgia")
         self.assertEqual(saved["website"], "https://proxima.example")
         self.assertFalse(saved["email_verified"])
-        self.assertFalse(saved["phone_verified"])
+        self.assertTrue(saved["phone_verified"], "A phone explicitly entered for this new campaign is eligible for matching fields.")
+        self.assertFalse(db.campaign("c1")["phone_verified"], "An existing number stays unverified unless re-entered for a new campaign.")
         self.assertEqual(saved["first_name"], "")
         self.assertEqual(saved["last_name"], "")
         self.assertEqual(saved["job_title"], "")
 
-    def test_inquiry_message_preserves_user_text_and_only_user_details(self):
+    def test_saved_legacy_form_drafts_are_refreshed_to_creator_message_and_drop_moq_subject(self):
+        fields = {
+            "message":{"value":"Hello, generated template"},
+            "quantity":{"value":"500 units","required":False},
+            "subject":{"value":"Inquiry: valves","required":False},
+            "email":{"value":"old@buyer.example","required":True},
+            "phone":{"value":"old phone","required":False},
+            "__form__":{"missing_fields":[],"required_unmapped_fields":[]},
+        }
+        refreshed = _refresh_saved_form_values(fields, {"inquiry_message":"Use my exact message.","reply_email":"new@buyer.example","email_verified":False,"phone":"old phone","phone_verified":False})
+        self.assertEqual(refreshed["message"]["value"], "Use my exact message.")
+        self.assertEqual(refreshed["email"]["value"], "")
+        self.assertEqual(refreshed["phone"]["value"], "")
+        self.assertEqual(refreshed["__form__"]["missing_fields"], ["email"])
+        self.assertEqual(refreshed["quantity"]["value"], "")
+        self.assertEqual(refreshed["subject"]["value"], "")
+
+    def test_inquiry_message_is_exactly_the_creator_text_without_generated_additions(self):
+        with db.connect() as conn:
+            conn.execute("UPDATE campaigns SET specs='304 stainless',moq='500 units',requirements='ISO certification',purchasing_info='Urgent order' WHERE id='c1'")
         c = db.campaign("c1")
-        message = _message(c)
-        self.assertIn("Proxima Group represents a purchasing client", message)
-        self.assertIn("steel valves", message)
-        self.assertIn("Please quote the item.", message)
-        self.assertNotIn("confirmed order", message.lower())
+        self.assertEqual(_message(c), "Please quote the item.")
 
     def test_supplier_record_persistence_and_duplicate_key(self):
         with db.connect() as c:

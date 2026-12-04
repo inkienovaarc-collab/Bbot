@@ -142,6 +142,32 @@ def _message(c: dict) -> str:
     return build_inquiry_message(c)
 
 
+def _refresh_saved_form_values(fields: dict, campaign: dict) -> dict:
+    """Apply current campaign policy to mappings persisted by older detector versions."""
+    fields = fields or {}
+    meta = fields.setdefault("__form__", {})
+    if "message" in fields:
+        fields["message"]["value"] = build_inquiry_message(campaign)
+    for role, source_key in (("email", "reply_email"), ("phone", "phone")):
+        if role in fields:
+            verified = bool(campaign.get(f"{role}_verified"))
+            fields[role]["value"] = (campaign.get(source_key) or "").strip() if verified else ""
+            if not verified: fields[role]["value_reason"] = f"Campaign {role} is not marked verified."
+    for role, reason in (("quantity", "Target quantity is no longer collected in campaign inquiry details."),
+                         ("subject", "Bbot no longer generates an inquiry subject.")):
+        if role in fields:
+            fields[role]["value"] = ""
+            fields[role]["value_reason"] = reason
+    meta["missing_fields"] = [role for role in ("email", "message") if not fields.get(role, {}).get("value")]
+    required_unmapped = list(meta.get("required_unmapped_fields") or [])
+    for role, info in fields.items():
+        if role.startswith("__") or not info.get("required") or info.get("value"): continue
+        label = info.get("label") or role
+        if label not in required_unmapped: required_unmapped.append(label)
+    meta["required_unmapped_fields"] = required_unmapped
+    return fields
+
+
 async def _safe_goto(page, url: str):
     if not _safe_public_url(url): raise ValueError("Blocked non-public or non-HTTP(S) navigation target")
     await page.goto(url, wait_until="domcontentloaded", timeout=45000)
@@ -537,7 +563,7 @@ async def run_campaign(campaign_id: str):
             await context.route("**/*", _guard_route)
             page = await context.new_page()
             Path("data").mkdir(parents=True, exist_ok=True)
-            search_term = " ".join(x for x in (c.get("product", ""), c.get("location", "")) if x).strip()
+            search_term = (c.get("product") or "").strip()
             db.log(campaign_id, f"Opening Made-in-China search for: {search_term}", "SEARCH")
             try:
                 await _safe_goto(page, MIC)
@@ -814,7 +840,7 @@ async def prepare_one(supplier_id: int):
     if not c: raise ValueError("Campaign not found")
     if not c.get("show_browser"):
         raise ValueError("Visible browser mode must be enabled in the campaign before preparing supplier contact details")
-    fields = s["form_map"] or {}
+    fields = _refresh_saved_form_values(s["form_map"] or {}, c)
     meta = fields.get("__form__", {})
     if meta.get("conventional") is not True:
         raise ValueError("The inquiry form has no conventional form wrapper; preparation is blocked")

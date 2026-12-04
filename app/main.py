@@ -45,7 +45,6 @@ class CampaignIn(BaseModel):
     reply_email: str = Field(default="", max_length=250)
     email_verified: bool = False
     phone: str = Field(default="", max_length=80)
-    phone_verified: bool = False
     inquiry_message: str = Field(min_length=5, max_length=5000)
     purchasing_info: str = Field(default="", max_length=2500)
     submission_authorized: bool = False
@@ -88,8 +87,6 @@ def health():
 def create_campaign(payload: CampaignIn):
     if payload.email_verified and not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", payload.reply_email):
         raise HTTPException(422, "A valid email address is required before marking it verified")
-    if payload.phone_verified and not payload.phone.strip():
-        raise HTTPException(422, "Enter a phone number before marking it verified")
     cid = str(uuid.uuid4())
     created = db.now()
     contact_name = payload.contact_name.strip() or (f"{payload.first_name.strip()} {payload.last_name.strip()}".strip() if payload.first_name.strip() and payload.last_name.strip() else "")
@@ -98,10 +95,15 @@ def create_campaign(payload: CampaignIn):
         first_name,last_name,job_title,address,address2,city,region,postal_code,website,email_verified,phone_verified,
         inquiry_message,purchasing_info,submission_authorized,show_browser,state,stage,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,contact_name,payload.reply_email,payload.phone,payload.country,
-        payload.first_name,payload.last_name,payload.job_title,payload.address,payload.address2,payload.city,payload.region,payload.postal_code,payload.website,int(payload.email_verified),int(payload.phone_verified),
+        payload.first_name,payload.last_name,payload.job_title,payload.address,payload.address2,payload.city,payload.region,payload.postal_code,payload.website,int(payload.email_verified),int(bool(payload.phone.strip())),
         payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
     db.log(cid, "Campaign created and persisted", "CREATED")
     return db.campaign(cid)
+
+
+def worker_active(campaign_id: str) -> bool:
+    task = TASKS.get(campaign_id)
+    return bool(task and not task.done())
 
 
 @app.get("/api/campaigns")
@@ -110,7 +112,7 @@ def list_campaigns():
         rows = c.execute("SELECT * FROM campaigns ORDER BY created_at DESC").fetchall()
         result=[]
         for r in rows:
-            d=db.rowdict(r); d["stats"]=db.stats(d["id"]); result.append(d)
+            d=db.rowdict(r); d["stats"]=db.stats(d["id"]); d["worker_active"]=worker_active(d["id"]); result.append(d)
         return result
 
 
@@ -118,9 +120,8 @@ def list_campaigns():
 def delete_campaign(cid: str):
     if not db.campaign(cid):
         raise HTTPException(404, "Campaign not found")
-    active = TASKS.get(cid)
-    if active and not active.done():
-        raise HTTPException(409, "Stop the campaign and wait for its browser worker to finish before deleting it")
+    if worker_active(cid):
+        raise HTTPException(409, "The browser worker is still finishing its current operation. Keep the campaign open; delete becomes available when the worker exits.")
     if not db.delete_campaign(cid):
         # The conditional database delete prevents a worker from writing into a deleted campaign.
         raise HTTPException(409, "Stop the running campaign before deleting it")
@@ -134,6 +135,7 @@ def get_campaign(cid: str):
     if not c: raise HTTPException(404,"Campaign not found")
     c["stats"]=db.stats(cid)
     c["suppliers"]=db.suppliers(cid)
+    c["worker_active"]=worker_active(cid)
     return c
 
 
@@ -148,8 +150,7 @@ async def start_worker(cid: str):
 async def restart(cid: str):
     c = db.campaign(cid)
     if not c: raise HTTPException(404, "Campaign not found")
-    active = TASKS.get(cid)
-    if active and not active.done():
+    if worker_active(cid):
         raise HTTPException(409, "Wait for the current campaign worker to finish before restarting")
     await close_prepared_sessions_for_campaign(cid)
     restarted, reset_count, protected_count = db.restart_campaign(cid)

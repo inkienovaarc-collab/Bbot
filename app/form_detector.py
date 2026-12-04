@@ -459,7 +459,6 @@ class InquiryFormDetector:
             "email": (campaign.get("reply_email") or "").strip() if campaign.get("email_verified") else "",
             "phone": (campaign.get("phone") or "").strip() if campaign.get("phone_verified") else "",
             "country": (campaign.get("country") or "").strip(), "product": (campaign.get("product") or "").strip(),
-            "subject": f"Inquiry: {campaign.get('product','')}".strip(), "quantity": (campaign.get("moq") or "").strip(),
             "job_title": (campaign.get("job_title") or "").strip(), "address": (campaign.get("address") or "").strip(),
             "address2": (campaign.get("address2") or "").strip(),
             "city": (campaign.get("city") or "").strip(), "state": (campaign.get("region") or campaign.get("state_region") or "").strip(),
