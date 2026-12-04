@@ -160,6 +160,8 @@ def _refresh_saved_form_values(fields: dict, campaign: dict) -> dict:
     meta = fields.setdefault("__form__", {})
     if "message" in fields:
         fields["message"]["value"] = build_inquiry_message(campaign)
+    if "product" in fields:
+        fields["product"]["value"] = (campaign.get("product") or "").strip()
     for role, source_key in (("email", "reply_email"), ("phone", "phone")):
         if role in fields:
             verified = bool(campaign.get(f"{role}_verified"))
@@ -464,7 +466,7 @@ async def _navigate_to_supplier_page(page, first_url: str, index: int):
             raise RuntimeError("The original supplier results page can no longer be reached")
 
 
-_RETRYABLE_SUPPLIER_STATUSES = {"DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED"}
+_RETRYABLE_SUPPLIER_STATUSES = {"SEARCH_CHANGED", "DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED"}
 _PROTECTED_SUPPLIER_STATUSES = {"PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED", "SUBMISSION_UNCONFIRMED", "SUBMITTED", "SKIPPED"}
 
 
@@ -481,7 +483,7 @@ def _choose_supplier_work(existing: list[dict], page_for_profile: dict) -> tuple
         selected_keys.add(key)
     selected.sort(key=lambda s: page_for_profile[_profile_key(s["profile_url"])])
     finished = {_profile_key(s["profile_url"]) for s in existing
-                if s["status"] not in ("DISCOVERED", "PROFILE_OPENED")
+                if s["status"] not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED")
                 and _profile_key(s["profile_url"]) not in selected_keys
                 and (_profile_key(s["profile_url"]) in page_for_profile or s.get("submission_timestamp"))}
     return selected, len(finished)
@@ -886,7 +888,7 @@ async def run_campaign(campaign_id: str):
                         raise RuntimeError("Supplier name/profile link could not be re-identified on its Supplier List page; no Contact Now control will be used")
                     if not await _discovery_can_continue(campaign_id): break
                     results_url = listing_page.url
-                    reset_route = supplier["status"] in ("WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
+                    reset_route = supplier["status"] in ("SEARCH_CHANGED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
                     changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
                     if reset_route:
                         changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", supplier_emails=[], country="")
@@ -1012,7 +1014,7 @@ async def run_campaign(campaign_id: str):
                     current = db.get_supplier(sid)
                     if current:
                         db.update_supplier(sid, processed_at=db.now())
-                        if current["status"] not in ("DISCOVERED", "PROFILE_OPENED"): finished_count += 1
+                        if current["status"] not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED"): finished_count += 1
                     # Keep the Supplier List visible for the next supplier, closing only auxiliary pages.
                     for extra_page in list(context.pages):
                         if extra_page is not listing_page:

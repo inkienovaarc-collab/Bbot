@@ -239,23 +239,28 @@ async function refreshDetail(silent=false){
   if(activeId===requestedId)appendProcessingEvents(newEvents);
  }catch(err){if(!silent)alertMsg(err.message)}finally{detailRefreshInFlight=false}
 }
-let editCampaignId=null;
+let editCampaignId=null,editOriginal=null;
 function openEditCampaign(c){
  if(!c)return;
- editCampaignId=c.id;
+ editCampaignId=c.id;editOriginal={product:c.product,auto_submit_authorized:!!c.auto_submit_authorized,submission_authorized:!!c.submission_authorized};
  const form=$('#editCampaignForm');
- form.elements.namedItem('target_count').value=c.target_count;
- form.elements.namedItem('inquiry_message').value=c.inquiry_message;
+ for(const key of ['name','product','target_count','inquiry_message'])form.elements.namedItem(key).value=c[key]??'';
+ for(const key of ['show_browser','auto_submit_authorized'])form.elements.namedItem(key).checked=!!c[key];
  $('#editCampaignName').textContent=c.name;
  $('#editFormError').classList.add('hidden');$('#editFormError').textContent='';
- $('#editModal').classList.remove('hidden');form.elements.namedItem('target_count').focus();
+ $('#editModal').classList.remove('hidden');form.elements.namedItem('name').focus();
 }
-function closeEditCampaign(){if($('#saveEditCampaign').disabled)return;$('#editModal').classList.add('hidden');editCampaignId=null;$('#editCampaign')?.focus()}
+function closeEditCampaign(){if($('#saveEditCampaign').disabled)return;$('#editModal').classList.add('hidden');editCampaignId=null;editOriginal=null;$('#editCampaign')?.focus()}
 $('#closeEditModal').onclick=closeEditCampaign;$('#cancelEditModal').onclick=closeEditCampaign;
 $('#editCampaignForm').addEventListener('input',e=>{e.target.removeAttribute('aria-invalid');$('#editFormError').classList.add('hidden')});
 $('#editCampaignForm').addEventListener('submit',async e=>{
- e.preventDefault();const form=e.target,id=editCampaignId;if(!id)return;
- const payload={target_count:Number(form.elements.namedItem('target_count').value),inquiry_message:form.elements.namedItem('inquiry_message').value};
+ e.preventDefault();const form=e.target,id=editCampaignId;if(!id||!editOriginal)return;
+ const payload={name:form.elements.namedItem('name').value,product:form.elements.namedItem('product').value,target_count:Number(form.elements.namedItem('target_count').value),inquiry_message:form.elements.namedItem('inquiry_message').value,show_browser:form.elements.namedItem('show_browser').checked,auto_submit_authorized:form.elements.namedItem('auto_submit_authorized').checked,expected_product:editOriginal.product,expected_auto_submit_authorized:editOriginal.auto_submit_authorized};
+ if(payload.product!==editOriginal.product&&!confirm(`Changing the search phrase keeps existing supplier records but requires rediscovery before old unsent forms can be used. Saving does not start discovery or send inquiries.${payload.auto_submit_authorized?' When the campaign runs, automatic sends are authorized.':''} Continue?`))return;
+ if(payload.auto_submit_authorized&&(!editOriginal.auto_submit_authorized||!editOriginal.submission_authorized)){
+  if(!confirm('Enable automatic external inquiries? When this campaign runs, eligible suppliers may be contacted without individual approval. View filters do not restrict sending.'))return;
+  payload.auto_submit_confirmed=true;
+ }
  const errorBox=$('#editFormError'),save=$('#saveEditCampaign');errorBox.classList.add('hidden');save.disabled=true;
  try{
   await api(`/api/campaigns/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(payload)});

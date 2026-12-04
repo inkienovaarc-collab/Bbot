@@ -112,23 +112,62 @@ def campaign(campaign_id: str):
         return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
 
 
-def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: str):
-    """Update settings and unsent drafts atomically; never alter attempted inquiry records."""
+def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: str, *,
+                          name: str | None = None, product: str | None = None,
+                          show_browser: bool | None = None, auto_submit_authorized: bool | None = None,
+                          auto_submit_confirmed: bool = False, expected_product: str | None = None,
+                          expected_auto_submit_authorized: bool | None = None):
+    """Atomically edit inquiry details while preserving all historical supplier records."""
     with connect() as c:
-        c.execute("UPDATE campaigns SET target_count=?,inquiry_message=?,updated_at=? WHERE id=?",
-                  (target_count, inquiry_message, now(), campaign_id))
+        c.execute("BEGIN IMMEDIATE")
+        old = c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+        if old is None: raise ValueError("Campaign not found")
+        if ((expected_product is not None and old["product"] != expected_product) or
+            (expected_auto_submit_authorized is not None and bool(old["auto_submit_authorized"]) != expected_auto_submit_authorized)):
+            raise ValueError("The search phrase or automatic-send authorization changed. Reopen the edit form before saving.")
+        new_name = old["name"] if name is None else name
+        new_product = old["product"] if product is None else product
+        new_visible = bool(old["show_browser"]) if show_browser is None else show_browser
+        new_auto = bool(old["auto_submit_authorized"]) if auto_submit_authorized is None else auto_submit_authorized
+        new_submission = bool(old["submission_authorized"]) or auto_submit_authorized is True
+        was_auto_enabled = bool(old["auto_submit_authorized"] and old["submission_authorized"])
+        will_auto_enable = bool(new_auto and new_submission and not was_auto_enabled)
+        if will_auto_enable and not auto_submit_confirmed:
+            raise ValueError("Enabling automatic sending needs explicit confirmation. Reopen the edit form and confirm the change.")
+        product_changed = new_product != old["product"]
+        c.execute("""UPDATE campaigns SET name=?,product=?,target_count=?,inquiry_message=?,show_browser=?,
+                     auto_submit_authorized=?,submission_authorized=?,updated_at=? WHERE id=?""",
+                  (new_name, new_product, target_count, inquiry_message, int(new_visible), int(new_auto),
+                   int(new_submission), now(), campaign_id))
         rows = c.execute("""SELECT id,form_map FROM suppliers WHERE campaign_id=?
                             AND status NOT IN ('SUBMITTED','SUBMISSION_UNCONFIRMED')
                             AND COALESCE(submission_timestamp,'')=''""", (campaign_id,)).fetchall()
         for row in rows:
             try: fields = json.loads(row["form_map"] or "{}")
             except (ValueError, TypeError): continue
-            if not isinstance(fields, dict) or not isinstance(fields.get("message"), dict): continue
-            fields["message"]["value"] = inquiry_message
-            c.execute("UPDATE suppliers SET form_map=?,updated_at=? WHERE id=?",
-                      (json.dumps(fields, ensure_ascii=False), now(), row["id"]))
+            if not isinstance(fields, dict): continue
+            changed = False
+            if isinstance(fields.get("message"), dict):
+                fields["message"]["value"] = inquiry_message
+                changed = True
+            if isinstance(fields.get("product"), dict):
+                fields["product"]["value"] = new_product.strip()
+                changed = True
+            if changed:
+                c.execute("UPDATE suppliers SET form_map=?,updated_at=? WHERE id=?",
+                          (json.dumps(fields, ensure_ascii=False), now(), row["id"]))
+        stale_count = 0
+        if product_changed:
+            cur = c.execute("""UPDATE suppliers SET status='SEARCH_CHANGED',
+                stage='Search phrase changed; rediscovery required before preparation or sending',
+                attempts=0,updated_at=? WHERE campaign_id=? AND COALESCE(submission_timestamp,'')=''
+                AND status NOT IN ('SUBMITTED','SUBMISSION_UNCONFIRMED','HUMAN_VERIFICATION_REQUIRED',
+                'PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED','SKIPPED')""", (now(), campaign_id))
+            stale_count = cur.rowcount
+        auth_change = " Automatic sending enabled." if will_auto_enable else (" Automatic sending disabled." if not new_auto and old["auto_submit_authorized"] else "")
+        message = f"Campaign inquiry details updated; {stale_count} unsent supplier record(s) require rediscovery." + auth_change + " No inquiry was sent."
         c.execute("INSERT INTO events(campaign_id,timestamp,level,stage,message) VALUES(?,?,?,?,?)",
-                  (campaign_id, now(), "INFO", "EDIT", "Campaign inquiry message and supplier target updated; no inquiry was sent."))
+                  (campaign_id, now(), "WARNING" if auth_change or product_changed else "INFO", "EDIT", message))
 
 
 def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
@@ -184,7 +223,7 @@ def stats(campaign_id: str):
         rows = c.execute("SELECT status,COUNT(*) n FROM suppliers WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
     by = {r["status"]: r["n"] for r in rows}
     issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
-    return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED")),
+    return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED")),
             "submitted": by.get("SUBMITTED", 0), "unconfirmed": by.get("SUBMISSION_UNCONFIRMED", 0),
             "skipped": by.get("SKIPPED", 0), "errors": sum(by.get(status, 0) for status in issue_statuses),
             "by_status": by}

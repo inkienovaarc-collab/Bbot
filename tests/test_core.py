@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from app import db
 from app.main import TASKS, CampaignEdit, CampaignIn, create_campaign, edit_campaign, events, get_campaign, worker_active
-from app.engine import _PREPARED_SESSIONS, _prepared_lock, _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, close_prepared_one, prepare_one, submit_one
+from app.engine import _PREPARED_SESSIONS, _prepared_lock, _choose_supplier_work, _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, close_prepared_one, prepare_one, submit_one
 
 
 class _EmailPage:
@@ -87,6 +87,8 @@ class CoreTests(unittest.TestCase):
         message = "  Exact new inquiry.\nSecond line.  "
         result = asyncio.run(edit_campaign("c1", CampaignEdit(target_count=12, inquiry_message=message)))
         self.assertEqual((result["target_count"],result["inquiry_message"]), (12, message))
+        self.assertEqual((result["name"], result["product"]), ("Campaign", "steel valves"))
+        self.assertFalse(result["show_browser"]); self.assertFalse(result["auto_submit_authorized"])
         self.assertEqual(_message(result), message)
         self.assertEqual(_refresh_saved_form_values({"message":{}}, result)["message"]["value"], message)
         rows = {s["status"]:s for s in db.suppliers("c1")}
@@ -95,10 +97,80 @@ class CoreTests(unittest.TestCase):
             self.assertEqual(rows[status]["form_map"]["message"]["value"], "Old message")
         self.assertTrue(any(e["stage"] == "EDIT" for e in events("c1")))
 
+    def test_edit_every_inquiry_detail_preserves_history_and_invalidates_old_search_drafts(self):
+        statuses = ['INQUIRY_FORM_FOUND', 'FAILED', 'SUBMITTED', 'SUBMISSION_UNCONFIRMED', 'HUMAN_VERIFICATION_REQUIRED', 'MANUAL_ACTION_REQUIRED']
+        with db.connect() as c:
+            for index, status in enumerate(statuses):
+                c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,form_map,attempts,submission_timestamp,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                          ('c1',status, f'https://vendor{index}.en.made-in-china.com/', status,
+                           '{"message":{"value":"Old message"},"product":{"value":"old product"}}', 2,
+                           db.now() if status in ('SUBMITTED','SUBMISSION_UNCONFIRMED') else '', db.now(),db.now()))
+        message='  Exact edited message.\nLine two.  '
+        payload=CampaignEdit(name='Renamed campaign',product='new valves',target_count=125,
+                             inquiry_message=message,show_browser=True,auto_submit_authorized=True,
+                             auto_submit_confirmed=True,expected_product='steel valves',expected_auto_submit_authorized=False)
+        result=asyncio.run(edit_campaign('c1',payload))
+        self.assertEqual((result['name'],result['product'],result['target_count'],result['inquiry_message']),('Renamed campaign','new valves',125,message))
+        self.assertTrue(result['show_browser']); self.assertTrue(result['auto_submit_authorized']); self.assertTrue(result['submission_authorized'])
+        self.assertEqual(result['state'],'CREATED'); self.assertNotIn('c1',TASKS)
+        rows={s['name']:s for s in db.suppliers('c1')}
+        for status in ('INQUIRY_FORM_FOUND','FAILED'):
+            self.assertEqual(rows[status]['status'],'SEARCH_CHANGED')
+            self.assertEqual(rows[status]['attempts'],0)
+            self.assertEqual(rows[status]['form_map']['message']['value'],message)
+            self.assertEqual(rows[status]['form_map']['product']['value'],'new valves')
+            with self.assertRaisesRegex(ValueError,'not eligible'):
+                asyncio.run(prepare_one(rows[status]['id']))
+        for status in ('SUBMITTED','SUBMISSION_UNCONFIRMED'):
+            self.assertEqual(rows[status]['status'],status)
+            self.assertEqual(rows[status]['form_map']['message']['value'],'Old message')
+            self.assertEqual(rows[status]['form_map']['product']['value'],'old product')
+        for status in ('HUMAN_VERIFICATION_REQUIRED','MANUAL_ACTION_REQUIRED'):
+            self.assertEqual(rows[status]['status'],status)
+        self.assertEqual(_refresh_saved_form_values({'product':{'value':'old'}},result)['product']['value'],'new valves')
+        eligible=rows['INQUIRY_FORM_FOUND']
+        selected,_=_choose_supplier_work([eligible],{_profile_key(eligible['profile_url']):0})
+        self.assertEqual([s['id'] for s in selected],[eligible['id']])
+        self.assertEqual(db.stats('c1')['processed'],4)
+
+    def test_enabling_auto_send_requires_confirmation_and_disabling_retains_manual_authorization(self):
+        base=dict(target_count=5,inquiry_message='Please quote.')
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(edit_campaign('c1',CampaignEdit(**base,auto_submit_authorized=True)))
+        self.assertEqual(error.exception.status_code,409)
+        self.assertFalse(db.campaign('c1')['auto_submit_authorized'])
+        enabled=asyncio.run(edit_campaign('c1',CampaignEdit(**base,auto_submit_authorized=True,auto_submit_confirmed=True)))
+        self.assertTrue(enabled['auto_submit_authorized']); self.assertTrue(enabled['submission_authorized'])
+        disabled=asyncio.run(edit_campaign('c1',CampaignEdit(**base,auto_submit_authorized=False,show_browser=True)))
+        self.assertFalse(disabled['auto_submit_authorized']); self.assertTrue(disabled['submission_authorized']); self.assertTrue(disabled['show_browser'])
+        hidden=asyncio.run(edit_campaign('c1',CampaignEdit(**base,show_browser=False)))
+        self.assertFalse(hidden['show_browser']); self.assertFalse(hidden['auto_submit_authorized'])
+
+    def test_edit_does_not_silently_activate_inconsistent_old_authorization(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET auto_submit_authorized=1,submission_authorized=0 WHERE id='c1'")
+        legacy=asyncio.run(edit_campaign('c1',CampaignEdit(target_count=3,inquiry_message='Changed message.')))
+        self.assertTrue(legacy['auto_submit_authorized']); self.assertFalse(legacy['submission_authorized'])
+        with self.assertRaises(HTTPException):
+            asyncio.run(edit_campaign('c1',CampaignEdit(target_count=3,inquiry_message='Changed message.',auto_submit_authorized=True)))
+        confirmed=asyncio.run(edit_campaign('c1',CampaignEdit(target_count=3,inquiry_message='Changed message.',auto_submit_authorized=True,auto_submit_confirmed=True)))
+        self.assertTrue(confirmed['auto_submit_authorized']); self.assertTrue(confirmed['submission_authorized'])
+
+    def test_edit_rejects_stale_search_or_authorization_state_without_changing_any_fields(self):
+        for values in ({'expected_product':'outdated product'}, {'expected_auto_submit_authorized':True}):
+            with self.subTest(values=values), self.assertRaises(HTTPException) as error:
+                asyncio.run(edit_campaign('c1',CampaignEdit(name='Changed',target_count=4,inquiry_message='A new message',**values)))
+            self.assertEqual(error.exception.status_code,409)
+            self.assertEqual(db.campaign('c1')['name'],'Campaign')
+            self.assertEqual(db.campaign('c1')['inquiry_message'],'Please quote the item.')
+
     def test_edit_validates_fields_and_missing_campaign(self):
         for target, message in ((0, "valid message"), (1, "tiny"), (1, "x" * 5001)):
             with self.subTest(target=target, length=len(message)), self.assertRaises(ValidationError):
                 CampaignEdit(target_count=target, inquiry_message=message)
+        for fields in ({'name':''}, {'name':'x'*101}, {'product':'x'}, {'product':'x'*201}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                CampaignEdit(target_count=1,inquiry_message='valid',**fields)
         with self.assertRaises(HTTPException) as error:
             asyncio.run(edit_campaign("missing", CampaignEdit(target_count=1, inquiry_message="valid")))
         self.assertEqual(error.exception.status_code, 404)
@@ -138,10 +210,14 @@ class CoreTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[1] / "app" / "static"
         html = (root / "index.html").read_text()
         script = (root / "app.js").read_text()
-        self.assertIn('id="editCampaignForm"', html)
+        edit = html.split('id="editCampaignForm"',1)[1].split('</form>',1)[0]
+        for name in ('name','product','target_count','inquiry_message','show_browser','auto_submit_authorized'):
+            with self.subTest(field=name): self.assertIn(f'name="{name}"',edit)
         self.assertIn('id="editCampaign"', script)
         self.assertIn("method:'PATCH'", script)
         self.assertIn("inquiry_message:form.elements.namedItem('inquiry_message').value", script)
+        self.assertIn("payload.auto_submit_confirmed=true", script)
+        self.assertIn("expected_auto_submit_authorized:editOriginal.auto_submit_authorized", script)
 
     def test_inquiry_message_is_remembered_in_this_browser_for_new_campaigns(self):
         root = Path(__file__).resolve().parents[1]

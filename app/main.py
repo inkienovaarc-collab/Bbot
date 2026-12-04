@@ -53,8 +53,16 @@ class CampaignIn(BaseModel):
 
 
 class CampaignEdit(BaseModel):
+    # Optional additions preserve compatibility with older two-field edit clients.
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    product: Optional[str] = Field(default=None, min_length=2, max_length=200)
     target_count: int = Field(ge=1)
     inquiry_message: str = Field(min_length=5, max_length=5000)
+    show_browser: Optional[bool] = None
+    auto_submit_authorized: Optional[bool] = None
+    auto_submit_confirmed: bool = False
+    expected_product: Optional[str] = None
+    expected_auto_submit_authorized: Optional[bool] = None
 
 
 @asynccontextmanager
@@ -134,7 +142,14 @@ async def edit_campaign(cid: str, payload: CampaignEdit):
     if (any(s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW") for s in suppliers) or
             campaign_has_review_activity(cid, [s["id"] for s in suppliers])):
         raise HTTPException(409, "Close all supplier review browsers and wait for supplier operations to finish before editing.")
-    db.edit_campaign_inquiry(cid, payload.target_count, payload.inquiry_message)
+    try:
+        db.edit_campaign_inquiry(cid, payload.target_count, payload.inquiry_message,
+                                 name=payload.name, product=payload.product, show_browser=payload.show_browser,
+                                 auto_submit_authorized=payload.auto_submit_authorized,
+                                 auto_submit_confirmed=payload.auto_submit_confirmed,
+                                 expected_product=payload.expected_product,
+                                 expected_auto_submit_authorized=payload.expected_auto_submit_authorized)
+    except ValueError as e: raise HTTPException(409, str(e))
     return db.campaign(cid)
 
 
