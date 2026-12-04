@@ -804,6 +804,12 @@ def _prepared_lock(supplier_id: int) -> asyncio.Lock:
     return _PREPARED_LOCKS.setdefault(supplier_id, asyncio.Lock())
 
 
+def campaign_has_review_activity(campaign_id: str, supplier_ids: list[int]) -> bool:
+    """Prevent campaign edits while a review window or supplier operation is active."""
+    return (any(session.get("campaign_id") == campaign_id for session in _PREPARED_SESSIONS.values()) or
+            any(_PREPARED_LOCKS.get(sid) and _PREPARED_LOCKS[sid].locked() for sid in supplier_ids))
+
+
 async def _close_prepared_session(supplier_id: int):
     session = _PREPARED_SESSIONS.pop(supplier_id, None)
     if not session: return

@@ -93,7 +93,7 @@ function updateDetailActions(c){
  const signature=JSON.stringify([c.state,c.submission_authorized,c.worker_active,c.id]);
  if(signature===actionsSignature)return;
  actionsSignature=signature;
- $('#detailActions').innerHTML=`${c.state==='RUNNING'?'<button class="secondary" id="pause">Ⅱ Pause</button>':c.state==='PAUSED'||c.state==='CREATED'?'<button class="primary" id="resume">▶ '+(c.state==='CREATED'?'Start':'Resume')+'</button>':''}${['COMPLETED','FAILED','STOPPED'].includes(c.state)&&!c.worker_active?'<button class="primary" id="restartCampaign">↻ Restart campaign</button>':''}${['RUNNING','PAUSED'].includes(c.state)?'<button class="secondary" id="stop">■ Stop</button>':''}<a class="secondary" href="/api/campaigns/${encodeURIComponent(c.id)}/export.csv">↓ Export CSV</a>${!c.submission_authorized?'<button class="secondary" id="authorize">Authorize submissions</button>':''}<button type="button" class="secondary copy-button" id="copySupplierReview">Copy supplier review</button><button type="button" class="secondary copy-button" id="copyProcessingLog">Copy processing log</button><button class="danger" id="deleteCampaignDetail" ${c.worker_active?'disabled title="Worker is finishing its current operation; delete becomes available when it exits"':''}>${c.worker_active&&c.state==='STOPPED'?'Stopping…':'Delete campaign'}</button>`;
+ $('#detailActions').innerHTML=`${c.state==='RUNNING'?'<button class="secondary" id="pause">Ⅱ Pause</button>':c.state==='PAUSED'||c.state==='CREATED'?'<button class="primary" id="resume">▶ '+(c.state==='CREATED'?'Start':'Resume')+'</button>':''}${['COMPLETED','FAILED','STOPPED'].includes(c.state)&&!c.worker_active?'<button class="primary" id="restartCampaign">↻ Restart campaign</button>':''}${['RUNNING','PAUSED'].includes(c.state)?'<button class="secondary" id="stop">■ Stop</button>':''}<button type="button" class="secondary" id="editCampaign">Edit inquiry details</button><a class="secondary" href="/api/campaigns/${encodeURIComponent(c.id)}/export.csv">↓ Export CSV</a>${!c.submission_authorized?'<button class="secondary" id="authorize">Authorize submissions</button>':''}<button type="button" class="secondary copy-button" id="copySupplierReview">Copy supplier review</button><button type="button" class="secondary copy-button" id="copyProcessingLog">Copy processing log</button><button class="danger" id="deleteCampaignDetail" ${c.worker_active?'disabled title="Worker is finishing its current operation; delete becomes available when it exits"':''}>${c.worker_active&&c.state==='STOPPED'?'Stopping…':'Delete campaign'}</button>`;
 }
 function syncSupplierRows(c){
  const body=$('#supplierBody');
@@ -167,6 +167,7 @@ function bindDetailViewEvents(){
    return;
   }
   if(button.id==='stop'){await doAction('stop');return}
+  if(button.id==='editCampaign'){openEditCampaign(currentCampaignData);return}
   if(button.id==='authorize'){
    if(!confirm('Authorize external inquiry submission for this campaign? Each supplier will still require separate confirmation.'))return;
    try{await api(`/api/campaigns/${activeId}/authorize-submissions`,{method:'POST'});await refreshDetail()}catch(err){alertMsg(err.message)}return;
@@ -206,7 +207,7 @@ async function refreshDetail(silent=false){
   if(renderedDetailId!==c.id)renderDetailShell(c);
   setTextIfChanged($('#detailCampaignName'),c.name||'');
   setTextIfChanged($('#detailProduct'),c.product||'');
-  setTextIfChanged($('#detailCampaignMeta'),`Campaign ${c.id.slice(0,8)} · ${c.stage||'Idle'}${c.worker_active&&c.state==='STOPPED'?' · Worker is finishing; delete and restart will be available when it exits':''}`);
+  setTextIfChanged($('#detailCampaignMeta'),`Campaign ${c.id.slice(0,8)} · Supplier target ${c.target_count} · ${c.stage||'Idle'}${c.worker_active&&c.state==='STOPPED'?' · Worker is finishing; delete and restart will be available when it exits':''}`);
   setTextIfChanged($('#metricDiscovered'),c.stats.discovered);
   setTextIfChanged($('#metricProcessed'),c.stats.processed);
   setTextIfChanged($('#metricSubmitted'),c.stats.submitted);
@@ -219,6 +220,30 @@ async function refreshDetail(silent=false){
   if(activeId===requestedId)appendProcessingEvents(newEvents);
  }catch(err){if(!silent)alertMsg(err.message)}finally{detailRefreshInFlight=false}
 }
+let editCampaignId=null;
+function openEditCampaign(c){
+ if(!c)return;
+ editCampaignId=c.id;
+ const form=$('#editCampaignForm');
+ form.elements.namedItem('target_count').value=c.target_count;
+ form.elements.namedItem('inquiry_message').value=c.inquiry_message;
+ $('#editCampaignName').textContent=c.name;
+ $('#editFormError').classList.add('hidden');$('#editFormError').textContent='';
+ $('#editModal').classList.remove('hidden');form.elements.namedItem('target_count').focus();
+}
+function closeEditCampaign(){if($('#saveEditCampaign').disabled)return;$('#editModal').classList.add('hidden');editCampaignId=null;$('#editCampaign')?.focus()}
+$('#closeEditModal').onclick=closeEditCampaign;$('#cancelEditModal').onclick=closeEditCampaign;
+$('#editCampaignForm').addEventListener('input',e=>{e.target.removeAttribute('aria-invalid');$('#editFormError').classList.add('hidden')});
+$('#editCampaignForm').addEventListener('submit',async e=>{
+ e.preventDefault();const form=e.target,id=editCampaignId;if(!id)return;
+ const payload={target_count:Number(form.elements.namedItem('target_count').value),inquiry_message:form.elements.namedItem('inquiry_message').value};
+ const errorBox=$('#editFormError'),save=$('#saveEditCampaign');errorBox.classList.add('hidden');save.disabled=true;
+ try{
+  await api(`/api/campaigns/${encodeURIComponent(id)}`,{method:'PATCH',body:JSON.stringify(payload)});
+  save.disabled=false;closeEditCampaign();await refreshDetail();alertMsg('Inquiry details saved. No inquiries were sent.');
+ }catch(err){errorBox.textContent=err.message;errorBox.classList.remove('hidden');if(err.field){const field=form.elements.namedItem(err.field);field?.setAttribute('aria-invalid','true');field?.focus()}}
+ finally{save.disabled=false}
+});
 async function doAction(action){try{await api(`/api/campaigns/${activeId}/${action}`,{method:'POST'});await refreshDetail()}catch(e){alertMsg(e.message)}}
 const sidebarToggle=$('#sidebarToggle'),appLayout=$('.layout');
 sidebarToggle.addEventListener('click',()=>{const collapsed=appLayout.classList.toggle('sidebar-collapsed');sidebarToggle.setAttribute('aria-expanded',String(!collapsed));sidebarToggle.title=collapsed?'Expand sidebar':'Collapse sidebar';sidebarToggle.querySelector('span').textContent=collapsed?'Expand sidebar':'Collapse sidebar'});

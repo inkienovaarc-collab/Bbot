@@ -108,6 +108,25 @@ def campaign(campaign_id: str):
         return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
 
 
+def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: str):
+    """Update settings and unsent drafts atomically; never alter attempted inquiry records."""
+    with connect() as c:
+        c.execute("UPDATE campaigns SET target_count=?,inquiry_message=?,updated_at=? WHERE id=?",
+                  (target_count, inquiry_message, now(), campaign_id))
+        rows = c.execute("""SELECT id,form_map FROM suppliers WHERE campaign_id=?
+                            AND status NOT IN ('SUBMITTED','SUBMISSION_UNCONFIRMED')
+                            AND COALESCE(submission_timestamp,'')=''""", (campaign_id,)).fetchall()
+        for row in rows:
+            try: fields = json.loads(row["form_map"] or "{}")
+            except (ValueError, TypeError): continue
+            if not isinstance(fields, dict) or not isinstance(fields.get("message"), dict): continue
+            fields["message"]["value"] = inquiry_message
+            c.execute("UPDATE suppliers SET form_map=?,updated_at=? WHERE id=?",
+                      (json.dumps(fields, ensure_ascii=False), now(), row["id"]))
+        c.execute("INSERT INTO events(campaign_id,timestamp,level,stage,message) VALUES(?,?,?,?,?)",
+                  (campaign_id, now(), "INFO", "EDIT", "Campaign inquiry message and supplier target updated; no inquiry was sent."))
+
+
 def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
     """Reset unsent supplier work for a terminal campaign without touching attempted sends."""
     with connect() as c:

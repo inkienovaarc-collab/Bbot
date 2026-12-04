@@ -4,11 +4,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from app import db
-from app.main import TASKS, CampaignIn, create_campaign, events, get_campaign, worker_active
-from app.engine import _PREPARED_SESSIONS, _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, close_prepared_one, prepare_one, submit_one
+from app.main import TASKS, CampaignEdit, CampaignIn, create_campaign, edit_campaign, events, get_campaign, worker_active
+from app.engine import _PREPARED_SESSIONS, _prepared_lock, _contact_link_score, _emails_from_page, _extract_contact_details, _is_exact_contact_us_control, _is_exact_website_control, _is_external_supplier_website, _is_mic, _merge_supplier_emails, _message, _profile_key, _profile_url, _public_email, _refresh_saved_form_values, _safe_public_url, _same_supplier_site, _search_mode_from_hint, _supplier_name_from_link_text, close_prepared_one, prepare_one, submit_one
 
 
 class _EmailPage:
@@ -76,6 +77,70 @@ class CoreTests(unittest.TestCase):
             self.assertTrue(get_campaign("c1")["worker_active"])
         finally:
             TASKS.pop("c1", None)
+
+    def test_edit_inquiry_and_target_refreshes_only_unsent_drafts(self):
+        with db.connect() as c:
+            for status in ("INQUIRY_FORM_FOUND", "SUBMITTED", "SUBMISSION_UNCONFIRMED"):
+                c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,form_map,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                          ("c1",status, f"https://vendor.example/{status}", status, '{"message":{"value":"Old message"}}', db.now(),db.now()))
+        message = "  Exact new inquiry.\nSecond line.  "
+        result = asyncio.run(edit_campaign("c1", CampaignEdit(target_count=12, inquiry_message=message)))
+        self.assertEqual((result["target_count"],result["inquiry_message"]), (12, message))
+        self.assertEqual(_message(result), message)
+        self.assertEqual(_refresh_saved_form_values({"message":{}}, result)["message"]["value"], message)
+        rows = {s["status"]:s for s in db.suppliers("c1")}
+        self.assertEqual(rows["INQUIRY_FORM_FOUND"]["form_map"]["message"]["value"], message)
+        for status in ("SUBMITTED", "SUBMISSION_UNCONFIRMED"):
+            self.assertEqual(rows[status]["form_map"]["message"]["value"], "Old message")
+        self.assertTrue(any(e["stage"] == "EDIT" for e in events("c1")))
+
+    def test_edit_validates_fields_and_missing_campaign(self):
+        for target, message in ((0, "valid message"), (51, "valid message"), (1, "tiny"), (1, "x" * 5001)):
+            with self.subTest(target=target, length=len(message)), self.assertRaises(ValidationError):
+                CampaignEdit(target_count=target, inquiry_message=message)
+        with self.assertRaises(HTTPException) as error:
+            asyncio.run(edit_campaign("missing", CampaignEdit(target_count=1, inquiry_message="valid")))
+        self.assertEqual(error.exception.status_code, 404)
+
+    def test_edit_blocks_active_worker_and_open_or_inflight_review(self):
+        class RunningTask:
+            def done(self): return False
+        payload = CampaignEdit(target_count=4, inquiry_message="A new message")
+        TASKS["c1"] = RunningTask()
+        try:
+            with self.assertRaises(HTTPException) as error: asyncio.run(edit_campaign("c1", payload))
+            self.assertEqual(error.exception.status_code, 409)
+        finally: TASKS.pop("c1", None)
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                      ("c1", "Vendor", "https://vendor.example", "PREPARED_FOR_REVIEW", db.now(), db.now()))
+            sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
+        with self.assertRaises(HTTPException) as error: asyncio.run(edit_campaign("c1", payload))
+        self.assertEqual(error.exception.status_code, 409)
+        db.update_supplier(sid, status="PREPARATION_NEEDS_REVIEW")
+        with self.assertRaises(HTTPException) as error: asyncio.run(edit_campaign("c1", payload))
+        self.assertEqual(error.exception.status_code, 409)
+        db.update_supplier(sid, status="INQUIRY_FORM_FOUND")
+        _PREPARED_SESSIONS[sid] = {"campaign_id":"c1"}
+        try:
+            with self.assertRaises(HTTPException) as error: asyncio.run(edit_campaign("c1", payload))
+            self.assertEqual(error.exception.status_code, 409)
+        finally: _PREPARED_SESSIONS.pop(sid, None)
+        async def attempt_while_locked():
+            async with _prepared_lock(sid):
+                with self.assertRaises(HTTPException) as error: await edit_campaign("c1", payload)
+                self.assertEqual(error.exception.status_code, 409)
+        asyncio.run(attempt_while_locked())
+        self.assertEqual(db.campaign("c1")["inquiry_message"], "Please quote the item.")
+
+    def test_edit_campaign_ui_exposes_target_and_message(self):
+        root = Path(__file__).resolve().parents[1] / "app" / "static"
+        html = (root / "index.html").read_text()
+        script = (root / "app.js").read_text()
+        self.assertIn('id="editCampaignForm"', html)
+        self.assertIn('id="editCampaign"', script)
+        self.assertIn("method:'PATCH'", script)
+        self.assertIn("inquiry_message:form.elements.namedItem('inquiry_message').value", script)
 
     def test_inquiry_message_is_remembered_in_this_browser_for_new_campaigns(self):
         root = Path(__file__).resolve().parents[1]

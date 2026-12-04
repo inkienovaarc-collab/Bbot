@@ -3,4 +3,4 @@
 
 def build_inquiry_message(c: dict) -> str:
     """Return only the campaign creator's message, without generated additions."""
-    return (c.get("inquiry_message") or "").strip()
+    return c.get("inquiry_message") or ""

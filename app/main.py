@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db
-from .engine import close_all_prepared_sessions, close_prepared_one, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one
+from .engine import campaign_has_review_activity, close_all_prepared_sessions, close_prepared_one, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one
 
 TASKS: dict[str, asyncio.Task] = {}
 ROOT = Path(__file__).resolve().parent
@@ -49,6 +49,11 @@ class CampaignIn(BaseModel):
     purchasing_info: str = Field(default="", max_length=2500)
     submission_authorized: bool = False
     show_browser: bool = False
+
+
+class CampaignEdit(BaseModel):
+    target_count: int = Field(ge=1, le=50)
+    inquiry_message: str = Field(min_length=5, max_length=5000)
 
 
 @asynccontextmanager
@@ -114,6 +119,22 @@ def list_campaigns():
         for r in rows:
             d=db.rowdict(r); d["stats"]=db.stats(d["id"]); d["worker_active"]=worker_active(d["id"]); result.append(d)
         return result
+
+
+@app.patch("/api/campaigns/{cid}")
+async def edit_campaign(cid: str, payload: CampaignEdit):
+    # No await between these checks and the write: supplier preparation and worker
+    # startup on this event loop cannot interleave with the update.
+    campaign = db.campaign(cid)
+    if not campaign: raise HTTPException(404, "Campaign not found")
+    if campaign["state"] == "RUNNING" or worker_active(cid):
+        raise HTTPException(409, "Stop the campaign and wait for its worker to finish before editing.")
+    suppliers = db.suppliers(cid)
+    if (any(s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW") for s in suppliers) or
+            campaign_has_review_activity(cid, [s["id"] for s in suppliers])):
+        raise HTTPException(409, "Close all supplier review browsers and wait for supplier operations to finish before editing.")
+    db.edit_campaign_inquiry(cid, payload.target_count, payload.inquiry_message)
+    return db.campaign(cid)
 
 
 @app.delete("/api/campaigns/{cid}")
