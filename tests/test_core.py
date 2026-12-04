@@ -76,6 +76,17 @@ class CoreTests(unittest.TestCase):
         finally:
             TASKS.pop("c1", None)
 
+    def test_inquiry_message_is_remembered_in_this_browser_for_new_campaigns(self):
+        root = Path(__file__).resolve().parents[1]
+        script = (root / "app" / "static" / "app.js").read_text()
+        html = (root / "app" / "static" / "index.html").read_text()
+        self.assertIn("bbot.lastInquiryMessage", script)
+        self.assertIn("localStorage.getItem(INQUIRY_MESSAGE_STORAGE_KEY)", script)
+        self.assertIn("localStorage.setItem(INQUIRY_MESSAGE_STORAGE_KEY,message)", script)
+        self.assertIn("loadRememberedInquiryMessage()", script)
+        self.assertIn("rememberInquiryMessage(e.target.value)", script)
+        self.assertIn("prefilled for your next campaign", html)
+
     def test_new_campaign_form_keeps_phone_but_removes_requested_fields_and_phone_checkbox(self):
         html = (Path(__file__).resolve().parents[1] / "app" / "static" / "index.html").read_text()
         self.assertIn('name="phone"', html)
