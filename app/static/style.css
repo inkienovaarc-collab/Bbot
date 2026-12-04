@@ -30,3 +30,9 @@
 .table-scroll-top>div{height:1px}
 .table-scroll-top:focus-visible,#supplierTableScroll:focus-visible{outline:2px solid #53916b;outline-offset:-2px}
 .status.PREPARATION_NEEDS_REVIEW{background:#fff3db;color:#8b641d}
+.supplier-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;padding:14px 17px;background:#f7faf7;border-bottom:1px solid var(--line)}
+.filter-heading{grid-column:1/-1;display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11px;color:#536157}.filter-heading span{flex:1;color:#61766a}.filter-heading button{padding:6px 9px;font-size:10px}
+.supplier-filters label{display:flex;flex-direction:column;gap:5px;font-size:10px;font-weight:600;color:#536157}
+.supplier-filters input,.supplier-filters select{width:100%;min-width:0;border:1px solid #dce4de;border-radius:5px;padding:7px;background:#fff;color:var(--ink);font:11px 'DM Sans',sans-serif}
+.submission-evidence{margin-top:7px;font-size:10px;line-height:1.5;overflow-wrap:anywhere;color:#395847;max-width:240px}
+.status.MANUAL_ACTION_REQUIRED{background:#fff3db;color:#8b641d}

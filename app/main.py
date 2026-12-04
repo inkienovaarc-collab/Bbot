@@ -48,6 +48,7 @@ class CampaignIn(BaseModel):
     inquiry_message: str = Field(min_length=5, max_length=5000)
     purchasing_info: str = Field(default="", max_length=2500)
     submission_authorized: bool = False
+    auto_submit_authorized: bool = False
     show_browser: bool = False
 
 
@@ -98,10 +99,10 @@ def create_campaign(payload: CampaignIn):
     with db.connect() as c:
         c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,location,moq,requirements,company,contact_name,reply_email,phone,country,
         first_name,last_name,job_title,address,address2,city,region,postal_code,website,email_verified,phone_verified,
-        inquiry_message,purchasing_info,submission_authorized,show_browser,state,stage,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,contact_name,payload.reply_email,payload.phone,payload.country,
+        inquiry_message,purchasing_info,submission_authorized,auto_submit_authorized,show_browser,state,stage,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,contact_name,payload.reply_email,payload.phone,payload.country,
         payload.first_name,payload.last_name,payload.job_title,payload.address,payload.address2,payload.city,payload.region,payload.postal_code,payload.website,int(payload.email_verified),int(bool(payload.phone.strip())),
-        payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
+        payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized or payload.auto_submit_authorized),int(payload.auto_submit_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
     db.log(cid, "Campaign created and persisted", "CREATED")
     return db.campaign(cid)
 
@@ -150,12 +151,30 @@ def delete_campaign(cid: str):
     return {"deleted": True, "id": cid}
 
 
+def _confirmation_screenshot(supplier: dict) -> Optional[Path]:
+    if supplier.get("status") != "SUBMITTED": return None
+    try: campaign_id = str(uuid.UUID(supplier["campaign_id"]))
+    except (ValueError, TypeError, AttributeError): return None
+    path = Path("data") / f"{campaign_id}-supplier-{int(supplier['id'])}-confirmation.png"
+    return path if path.is_file() else None
+
+
+@app.get("/api/suppliers/{sid}/confirmation-image")
+def confirmation_image(sid: int):
+    supplier = db.get_supplier(sid)
+    path = _confirmation_screenshot(supplier) if supplier else None
+    if not path: raise HTTPException(404, "Confirmation screenshot not available")
+    return FileResponse(path, media_type="image/png", headers={"Cache-Control":"no-store"})
+
+
 @app.get("/api/campaigns/{cid}")
 def get_campaign(cid: str):
     c=db.campaign(cid)
     if not c: raise HTTPException(404,"Campaign not found")
     c["stats"]=db.stats(cid)
     c["suppliers"]=db.suppliers(cid)
+    for supplier in c["suppliers"]:
+        supplier["confirmation_screenshot_available"] = bool(_confirmation_screenshot(supplier))
     c["worker_active"]=worker_active(cid)
     return c
 
@@ -178,7 +197,7 @@ async def restart(cid: str):
     if not restarted:
         raise HTTPException(409, "Only completed, failed, or stopped campaigns can be restarted; pause or stop an active run first")
     await start_worker(cid)
-    db.log(cid, f"Campaign restarted. Reset {reset_count} unsent supplier record(s); preserved {protected_count} submitted, uncertain, skipped, or verification-required record(s). No inquiries were sent by restart.", "RESTART", "WARNING")
+    db.log(cid, f"Campaign restarted. Reset {reset_count} unsent supplier record(s); preserved {protected_count} submitted, uncertain, skipped, or verification-required record(s). If automatic sending is enabled, eligible suppliers may be sent inquiries during this run.", "RESTART", "WARNING")
     return {"state": "RUNNING", "reset_suppliers": reset_count, "preserved_suppliers": protected_count}
 
 
@@ -236,6 +255,27 @@ def authorize(cid: str):
     return {"submission_authorized":True}
 
 
+@app.post("/api/campaigns/{cid}/authorize-auto-submit")
+async def authorize_auto_submit(cid: str):
+    c = db.campaign(cid)
+    if not c: raise HTTPException(404, "Campaign not found")
+    if c["state"] == "RUNNING" or worker_active(cid):
+        raise HTTPException(409, "Stop the campaign and wait for its worker before enabling automatic sends.")
+    with db.connect() as conn:
+        conn.execute("UPDATE campaigns SET submission_authorized=1,auto_submit_authorized=1,updated_at=? WHERE id=?", (db.now(), cid))
+    db.log(cid, "User explicitly enabled automatic inquiries for eligible suppliers on future campaign runs. Filters do not restrict sending.", "AUTHORIZATION", "WARNING")
+    return {"auto_submit_authorized": True}
+
+
+@app.post("/api/campaigns/{cid}/disable-auto-submit")
+async def disable_auto_submit(cid: str):
+    if not db.campaign(cid): raise HTTPException(404, "Campaign not found")
+    with db.connect() as conn:
+        conn.execute("UPDATE campaigns SET auto_submit_authorized=0,updated_at=? WHERE id=?", (db.now(), cid))
+    db.log(cid, "User disabled automatic inquiries. Any click already dispatched may still complete; inspect uncertain outcomes before taking action.", "AUTHORIZATION", "WARNING")
+    return {"auto_submit_authorized": False}
+
+
 @app.post("/api/suppliers/{sid}/prepare")
 async def prepare(sid: int):
     s=db.get_supplier(sid)
@@ -281,7 +321,7 @@ def events(cid: str, after: int = 0, before: int = 0):
 def export_csv(cid: str):
     if not db.campaign(cid): raise HTTPException(404,"Campaign not found")
     rows=db.suppliers(cid)
-    columns=["id","name","profile_url","contact_now_target_url","website_url","contact_page_url","inquiry_form_url","country","contact_email","contact_details","supplier_emails","status","submission_timestamp","submission_confirmation","error","stage"]
+    columns=["id","name","profile_url","contact_now_target_url","website_url","contact_page_url","inquiry_form_url","country","contact_email","contact_details","supplier_emails","status","submission_timestamp","submission_confirmation","processed_at","error","stage"]
     output=io.StringIO(); writer=csv.DictWriter(output,fieldnames=columns,extrasaction="ignore"); writer.writeheader()
     for row in rows:
         row["contact_details"] = json.dumps(row.get("contact_details") or {}, ensure_ascii=False)
