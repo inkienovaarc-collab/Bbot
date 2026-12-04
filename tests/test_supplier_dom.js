@@ -26,6 +26,23 @@ assert.equal(info.supplier_card,true);
 assert.equal(info.first_line,'Forway Wheel Co., Ltd');
 assert.equal(info.product_link,false);
 assert.equal(getCard(product).product_link,true);
+// Page 3 screenshot: a supplier card without Business Type still has product,
+// location and supplier-contact signals.
+const noType=node({cls:'supplier-card',text:'Hunan Luniu Industrial Group Co., Ltd.\nMain Products: TBR Tyre, PCR Tire\nCity/Province: Changsha, Hunan\nContact Now\nChat with Supplier'});
+const noTypeName=node({tag:'A',parent:node({tag:'H2',parent:noType}),text:'Hunan Luniu Industrial Group Co., Ltd.'});
+const noTypeInfo=getCard(noTypeName);
+assert.equal(noTypeInfo.supplier_card,true);
+assert.equal(noTypeInfo.first_line,'Hunan Luniu Industrial Group Co., Ltd.');
+const noTypeProduct=node({tag:'A',parent:node({cls:'product-item',parent:noType}),text:'Tractor tyre'});
+assert.equal(getCard(noTypeProduct).product_link,true);
+const noLocation=node({text:'Somewhere\nMain Products: Tyres\nContact Now'});
+assert.equal(getCard(node({tag:'A',parent:noLocation})),null);
+const noContact=node({text:'Somewhere\nMain Products: Tyres\nCity/Province: Qingdao'});
+assert.equal(getCard(node({tag:'A',parent:noContact})),null);
+const noTypeAd=node({text:'Sponsored\nMain Products: Tyres\nCity/Province: Qingdao\nContact Now'});
+assert.equal(getCard(node({tag:'A',parent:noTypeAd})).sponsored,true);
+const mixed=node({text:'Main Products: Tyres\nCity/Province: Changsha\nContact Now\nBusiness Type: A\nMain Products: Wheel\nCity/Province: Qingdao\nContact Now'});
+assert.equal(getCard(node({tag:'A',parent:mixed})),null);
 assert.equal(getCard(node({tag:'A',text:'Contact Us'})),null);
 const promoted=node({cls:'supplier-card',text:'Sponsored\nBusiness Type: Trading Company\nMain Products: Wheel'});
 assert.equal(getCard(node({tag:'A',parent:promoted})).sponsored,true);

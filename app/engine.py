@@ -4,7 +4,7 @@ import asyncio
 import ipaddress
 import json
 import re
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from pathlib import Path
 
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
@@ -231,9 +231,13 @@ _SUPPLIER_CARD_INFO = r"""a => {
     const text = card.innerText || '';
     const bt = (text.match(/business\s*type\s*[:：]/ig) || []).length;
     const mp = (text.match(/main\s*products?\s*[:：]/ig) || []).length;
-    if (bt && mp) {
+    const location = (text.match(/city\s*\/\s*province\s*[:：]/ig) || []).length;
+    const contact = /\b(?:contact\s+now|chat\s+with\s+supplier)\b/i.test(text);
+    // Some genuine supplier cards omit Business Type, but retain their product,
+    // location and supplier-contact controls. Inspect text only; never click them.
+    if (mp && (bt || (location && contact))) {
       // A wrapper containing multiple supplier cards is not itself a supplier card.
-      if (bt !== 1 || mp !== 1 || text.length > 12000) return null;
+      if (mp !== 1 || bt > 1 || location > 1 || text.length > 12000) return null;
       const lines = text.split(/\n/).map(x => x.trim()).filter(Boolean);
       const attrs = [card.className, card.id, card.getAttribute('aria-label')].join(' ');
       let node = a, product = false, nameHeading = false;
@@ -299,20 +303,64 @@ _PAGINATION_INFO = r"""e => {
 }"""
 
 
+_SUPPLIER_SEARCH_KEYWORDS = {"word", "keyword", "searchword", "searchkey"}
+_PRETTY_SUPPLIER_SEARCH = re.compile(r"^/company-search/([^/]+)/C1/([1-9][0-9]*)\.html/?$", re.IGNORECASE)
+
+
+def _search_word_from_query(query: str) -> str | None:
+    values = [value for key, entries in parse_qs(query, keep_blank_values=True).items()
+              if key.casefold() in _SUPPLIER_SEARCH_KEYWORDS for value in entries]
+    normalized = {re.sub(r"\s+", " ", value).strip().casefold() for value in values}
+    if len(normalized) != 1 or not next(iter(normalized)): return None
+    return next(iter(normalized))
+
+
+def _pretty_supplier_word(path: str) -> str | None:
+    match = _PRETTY_SUPPLIER_SEARCH.fullmatch(path)
+    if not match: return None
+    try: keyword = unquote(match.group(1), errors="strict")
+    except (UnicodeDecodeError, ValueError): return None
+    # An encoded separator or control character cannot be part of a single search segment.
+    if not keyword or any(char in keyword for char in "/\\") or any(ord(char) < 32 for char in keyword): return None
+    return re.sub(r"\s+", " ", keyword).strip().casefold()
+
+
 def _same_supplier_results_route(target: str, first_url: str) -> bool:
-    """Pagination may change the page number, but not the search destination or keyword."""
-    if not _safe_public_url(target) or not _is_mic(target): return False
+    """Accept only the original MIC supplier search and its known paginated URL format."""
+    if not _safe_public_url(target) or not _safe_public_url(first_url): return False
     try:
         a, b = urlparse(target), urlparse(first_url)
-        if (a.scheme.lower(), (a.hostname or '').lower(), a.port, a.path.rstrip('/')) != (b.scheme.lower(), (b.hostname or '').lower(), b.port, b.path.rstrip('/')): return False
-        old = {k.casefold():v for k,v in parse_qs(b.query).items()}
-        new = {k.casefold():v for k,v in parse_qs(a.query).items()}
-        return all(new.get(k) == old[k] for k in ('word', 'keyword', 'searchword', 'searchkey') if k in old)
-    except Exception: return False
+        if not _is_mic(target) or not _is_mic(first_url): return False
+        def origin(p): return (p.scheme.lower(), (p.hostname or "").lower(), p.port or (443 if p.scheme.lower() == "https" else 80))
+        if origin(a) != origin(b): return False
+        source_legacy = b.path.rstrip("/").casefold() == "/companysearch.do"
+        target_legacy = a.path.rstrip("/").casefold() == "/companysearch.do"
+        source_pretty, target_pretty = _pretty_supplier_word(b.path), _pretty_supplier_word(a.path)
+        if source_legacy:
+            expected = _search_word_from_query(b.query)
+            # Never infer the keyword from a malformed or ambiguous original search.
+            if expected is None: return a.path == b.path and a.query == b.query
+            if target_legacy: return _search_word_from_query(a.query) == expected
+            if target_pretty is None: return False
+            # MIC encodes spaces in this path as %2B. Preserve literal plus signs
+            # in the original query rather than treating them as interchangeable.
+            matching = target_pretty == expected or ("+" not in expected and target_pretty.replace("+", " ") == expected)
+            query_word = _search_word_from_query(a.query)
+            has_query_word = any(k.casefold() in _SUPPLIER_SEARCH_KEYWORDS for k in parse_qs(a.query, keep_blank_values=True))
+            return matching and (not has_query_word or query_word == expected)
+        if source_pretty is None or target_pretty is None or target_pretty != source_pretty: return False
+        # A conflicting or ambiguous explicit query must not override the path.
+        has_query_word = any(k.casefold() in _SUPPLIER_SEARCH_KEYWORDS for k in parse_qs(a.query, keep_blank_values=True))
+        if has_query_word:
+            query_word = _search_word_from_query(a.query)
+            return bool(query_word and query_word in {source_pretty, source_pretty.replace("+", " ")})
+        return True
+    except (ValueError, TypeError): return False
 
 
 async def _next_supplier_control(page, first_url: str):
     candidates = page.locator("a,button,[role='button']")
+    rejected_path = None
     for i in range(await candidates.count()):
         item = candidates.nth(i)
         try:
@@ -327,12 +375,13 @@ async def _next_supplier_control(page, first_url: str):
             if info.get('disabled') or not await item.is_enabled(): continue
             href = await item.get_attribute('href') or ''
             if href and not _same_supplier_results_route(urljoin(page.url, href), first_url):
-                raise RuntimeError("Supplier pagination points outside the original supplier search; stopped safely")
+                rejected_path = urlparse(urljoin(page.url, href)).path[:240] or "(no path)"
+                continue
             return item
-        except RuntimeError:
-            raise
         except Exception:
             continue
+    if rejected_path is not None:
+        raise RuntimeError(f"Supplier pagination points outside the original supplier search (destination path: {rejected_path}); stopped safely")
     return None
 
 

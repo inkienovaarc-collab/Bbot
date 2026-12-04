@@ -46,6 +46,7 @@ class SupplierDiscoveryTests(unittest.TestCase):
         anchors = [
             Anchor('Forway Wheel Co., Ltd','https://forway.en.made-in-china.com/',card),
             Anchor('Forway Wheel Co., Ltd','https://forway.en.made-in-china.com/?track=x',card),
+            Anchor('Hunan Luniu Industrial Group Co., Ltd.','https://luniu.en.made-in-china.com/',dict(card, first_line='Hunan Luniu Industrial Group Co., Ltd.')),
             Anchor('Tractor Tire','https://forway.en.made-in-china.com/',product),
             Anchor('Company Profile','https://forway.en.made-in-china.com/',dict(card,name_heading=True)),
             Anchor('Contact Now','https://forway.en.made-in-china.com/',dict(card,name_heading=True)),
@@ -58,7 +59,7 @@ class SupplierDiscoveryTests(unittest.TestCase):
         ]
         page = MagicMock(); page.url = FIRST; page.locator.return_value = Locator(anchors)
         rows = asyncio.run(_supplier_result_rows(page))
-        self.assertEqual([(r['name'],r['profile_url']) for r in rows], [('Forway Wheel Co., Ltd','https://forway.en.made-in-china.com')])
+        self.assertEqual([(r['name'],r['profile_url']) for r in rows], [('Forway Wheel Co., Ltd','https://forway.en.made-in-china.com'), ('Hunan Luniu Industrial Group Co., Ltd.','https://luniu.en.made-in-china.com')])
         self.assertFalse(_listing_supplier_name('Product gallery',dict(card,name_heading=False)))
 
     def test_processing_plan_skips_duplicate_and_previously_attempted_supplier_identities(self):
@@ -128,6 +129,47 @@ class SupplierDiscoveryTests(unittest.TestCase):
                 asyncio.run(_advance_supplier_page(page,FIRST))
         button.click.assert_awaited_once()
 
+    def test_screenshot_pagination_format_matches_original_search(self):
+        first = 'https://www.made-in-china.com/companysearch.do?subaction=hunt&mode=and&code=0&style=b&isOpenCorrection=1&word=tractor+tyre'
+        second = 'https://www.made-in-china.com/company-search/tractor%2Btyre/C1/2.html'
+        third = 'https://www.made-in-china.com/company-search/tractor%2Btyre/C1/3.html'
+        self.assertTrue(_same_supplier_results_route(first, first))
+        self.assertTrue(_same_supplier_results_route(second, first))
+        self.assertTrue(_same_supplier_results_route(third, first))
+        self.assertTrue(_same_supplier_results_route(third, second))
+        for bad in ('https://www.made-in-china.com/company-search/tractor%2Btires/C1/2.html',
+                    'https://www.made-in-china.com/company-search/tractor%2Btyre/C2/2.html',
+                    'https://www.made-in-china.com/company-search/tractor%2Btyre/C1/0.html',
+                    'https://www.made-in-china.com/company-search/tractor%2Btyre/C1/2.html?word=other',
+                    'https://www.made-in-china.com/company-search/tractor%252Btyre/C1/2.html',
+                    'https://www.made-in-china.com/company-search/tractor%2Ftyre/C1/2.html',
+                    'https://made-in-china.com.attacker.example/company-search/tractor%2Btyre/C1/2.html',
+                    'https://www.made-in-china.com/product/tractor%2Btyre/C1/2.html'):
+            with self.subTest(url=bad): self.assertFalse(_same_supplier_results_route(bad, first))
+        literal_plus='https://www.made-in-china.com/companysearch.do?word=c%2B%2B+valves'
+        self.assertFalse(_same_supplier_results_route('https://www.made-in-china.com/company-search/c%2B%2B%2Bvalves/C1/2.html', literal_plus))
+        self.assertFalse(_same_supplier_results_route(second, 'https://www.made-in-china.com/companysearch.do?word=tractor+tyre&word=other'))
+
+    def test_discovery_follows_screenshot_urls_and_includes_all_three_pages(self):
+        first = 'https://www.made-in-china.com/companysearch.do?word=tractor+tyre'
+        urls = [first, 'https://www.made-in-china.com/company-search/tractor%2Btyre/C1/2.html',
+                'https://www.made-in-china.com/company-search/tractor%2Btyre/C1/3.html']
+        rows = [[{'name':name,'profile_url':f'https://vendor{i}.en.made-in-china.com/', 'profile_link_index':0}]
+                for i,name in enumerate(['Forway Wheel','Hebei Wanjun','Hunan Luniu'])]
+        page = MagicMock(); page.url = first; page.wait_for_timeout = AsyncMock(); page.wait_for_load_state = AsyncMock()
+        async def page_rows(p): return rows[urls.index(p.url)]
+        async def next_control(p, origin):
+            index = urls.index(p.url)
+            if index == len(urls)-1: return None
+            button = MagicMock()
+            async def click(**kwargs): p.url = urls[index+1]
+            button.click = AsyncMock(side_effect=click)
+            return button
+        with patch('app.engine._supplier_result_rows', side_effect=page_rows), patch('app.engine._next_supplier_control', side_effect=next_control), patch('app.engine._challenge', new_callable=AsyncMock, return_value=False):
+            result = asyncio.run(_collect_supplier_pages(page,'c1',first))
+        self.assertEqual(len(result),3)
+        self.assertEqual([s['name'] for s in db.suppliers('c1')], ['Forway Wheel','Hebei Wanjun','Hunan Luniu'])
+
     def test_pagination_stays_on_same_search_route_and_keyword(self):
         self.assertTrue(_same_supplier_results_route('https://www.made-in-china.com/companysearch.do?word=tractor&page=2', FIRST))
         for url in ('https://example.com/companysearch.do?word=tractor&page=2',
@@ -150,6 +192,21 @@ class SupplierDiscoveryTests(unittest.TestCase):
             p = MagicMock(); p.url = FIRST; p.locator.return_value = Locator([irrelevant,bad])
             with self.assertRaisesRegex(RuntimeError, 'outside'):
                 await _next_supplier_control(p,FIRST)
+        asyncio.run(check())
+
+    def test_unrelated_next_control_does_not_hide_the_valid_pagination_link(self):
+        async def check():
+            async def entry(href):
+                item = MagicMock(); item.is_visible = AsyncMock(return_value=True); item.is_enabled = AsyncMock(return_value=True)
+                item.inner_text = AsyncMock(return_value='Next')
+                async def attr(key): return {'href':href,'rel':'','aria-label':''}.get(key,'')
+                item.get_attribute = AsyncMock(side_effect=attr)
+                item.evaluate = AsyncMock(return_value={'pagination':True,'disabled':False})
+                return item
+            wrong = await entry('https://example.com/')
+            right = await entry('https://www.made-in-china.com/companysearch.do?word=tractor&page=2')
+            page = MagicMock(); page.url = FIRST; page.locator.return_value = Locator([wrong,right])
+            self.assertIs(await _next_supplier_control(page,FIRST), right)
         asyncio.run(check())
 
     def test_create_and_edit_accept_targets_over_50(self):
