@@ -421,8 +421,14 @@ async def _discovery_can_continue(campaign_id: str) -> bool:
 
 
 async def _collect_supplier_pages(page, campaign_id: str, first_url: str) -> dict | None:
-    """Collect all visible pages, preserving existing records and deduplicating profiles."""
-    existing = {_profile_key(s['profile_url']):s for s in db.suppliers(campaign_id)}
+    """Collect unique profiles up to the optional campaign-wide discovery limit."""
+    campaign = db.campaign(campaign_id)
+    limit = campaign.get('discovery_limit')
+    product = campaign['product']
+    # The dashboard count is the number of stored supplier records, including legacy rows.
+    suppliers = db.suppliers(campaign_id)
+    total = len(suppliers)
+    existing = {_profile_key(s['profile_url']): s for s in suppliers}
     page_for_profile, seen_pages = {}, set()
     index = 0
     while True:
@@ -439,22 +445,45 @@ async def _collect_supplier_pages(page, campaign_id: str, first_url: str) -> dic
         for row in rows:
             key = _profile_key(row['profile_url'])
             if key in page_for_profile: continue
+            if key not in existing:
+                if limit is not None and total >= limit:
+                    continue
+                with db.connect() as conn:
+                    cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at,listing_page,listing_product) VALUES(?,?,?,?,?,?,?,?,?)",
+                        (campaign_id, row['name'], row['profile_url'], 'DISCOVERED', 'Supplier name/profile link discovered', db.now(), db.now(), index, product))
+                    if cur.rowcount:
+                        inserted += 1
+                        total += 1
+                if not cur.rowcount:
+                    # A concurrent/legacy duplicate was not added; do not count or use it.
+                    continue
+                existing[key] = dict(row, id=cur.lastrowid)
+            else:
+                # Save only a page hint, not permission to process: the live card is
+                # checked again immediately before any supplier interaction.
+                with db.connect() as conn:
+                    conn.execute("UPDATE suppliers SET listing_page=?,listing_product=? WHERE id=?", (index, product, existing[key]['id']))
             page_for_profile[key] = index
-            if key in existing: continue
-            with db.connect() as conn:
-                cur = conn.execute("INSERT OR IGNORE INTO suppliers(campaign_id,name,profile_url,status,stage,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
-                    (campaign_id, row['name'], row['profile_url'], 'DISCOVERED', 'Supplier name/profile link discovered', db.now(), db.now()))
-                inserted += cur.rowcount
-            existing[key] = row
         db.log(campaign_id, f"Supplier results page {index+1}: {len(rows)} verified supplier listing(s), {inserted} new; ads and unrelated links ignored.", "DISCOVERY")
+        if limit is not None and total >= limit:
+            db.log(campaign_id, f"Discovery limit reached ({total} saved / {limit} limit); no additional suppliers added. Existing records are retained.", "DISCOVERY")
+            break
         if not await _discovery_can_continue(campaign_id): return None
         if not await _advance_supplier_page(page, first_url):
             db.log(campaign_id, "No supported enabled Next control was found; supplier-page discovery ended. If more pages are visible, the site layout may need updating.", "DISCOVERY")
             break
         index += 1
     if not page_for_profile:
-        db.log(campaign_id, "No verifiable supplier listing cards were found. The site layout may have changed; no unrelated links were added.", "DISCOVERY", "WARNING")
+        db.log(campaign_id, "No verifiable saved supplier listing cards were found on visited pages.", "DISCOVERY", "WARNING")
     return page_for_profile
+
+
+def _add_saved_listing_hints(page_for_profile: dict, suppliers: list[dict], product: str) -> None:
+    """Restore navigation hints, never proof of a live listing or permission to send."""
+    for supplier in suppliers:
+        if (supplier.get('listing_product') == product and supplier.get('listing_page') is not None
+                and supplier['status'] != 'SEARCH_CHANGED'):
+            page_for_profile.setdefault(_profile_key(supplier['profile_url']), supplier['listing_page'])
 
 
 async def _navigate_to_supplier_page(page, first_url: str, index: int):
@@ -863,12 +892,15 @@ async def run_campaign(campaign_id: str):
                 await context.close(); await browser.close()
                 return
             existing = db.suppliers(campaign_id)
-            # Only process records re-verified as genuine supplier listings during this run.
+            # Saved page hints allow resumed capped campaigns to reach earlier discoveries.
+            # Every candidate is re-identified on a live supplier card before interaction.
+            _add_saved_listing_hints(page_for_profile, existing, c['product'])
+            # Only process records with a current listing or a saved same-search page hint.
             # Previously stored records are preserved, but unmatched legacy rows are not acted on.
             verified_ids = {s["id"] for s in existing if _profile_key(s["profile_url"]) in page_for_profile}
             old_unverified = sum(1 for s in existing if s["id"] not in verified_ids)
             if old_unverified:
-                db.log(campaign_id, f"{old_unverified} older record(s) were not re-identified on the current Supplier List; preserved without processing.", "DISCOVERY", "WARNING")
+                db.log(campaign_id, f"{old_unverified} older record(s) have no current-search listing or saved page hint; preserved without processing.", "DISCOVERY", "WARNING")
             to_process, finished_count = _choose_supplier_work(existing, page_for_profile)
             listing_page = page
             for supplier in to_process:

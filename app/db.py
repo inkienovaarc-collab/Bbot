@@ -33,7 +33,7 @@ def init_db():
     with connect() as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS campaigns (
-          id TEXT PRIMARY KEY, name TEXT NOT NULL, product TEXT NOT NULL, specs TEXT DEFAULT '', target_count INTEGER NOT NULL,
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, product TEXT NOT NULL, specs TEXT DEFAULT '', target_count INTEGER NOT NULL, discovery_limit INTEGER,
           location TEXT DEFAULT '', moq TEXT DEFAULT '', requirements TEXT DEFAULT '', company TEXT NOT NULL,
           contact_name TEXT NOT NULL DEFAULT '', reply_email TEXT NOT NULL DEFAULT '', phone TEXT DEFAULT '', country TEXT DEFAULT '',
           first_name TEXT DEFAULT '', last_name TEXT DEFAULT '', job_title TEXT DEFAULT '', address TEXT DEFAULT '', address2 TEXT DEFAULT '',
@@ -74,6 +74,7 @@ def init_db():
             "region": "TEXT NOT NULL DEFAULT ''", "postal_code": "TEXT NOT NULL DEFAULT ''", "website": "TEXT NOT NULL DEFAULT ''",
             "email_verified": "INTEGER NOT NULL DEFAULT 0", "phone_verified": "INTEGER NOT NULL DEFAULT 0",
             "show_browser": "INTEGER NOT NULL DEFAULT 0", "auto_submit_authorized": "INTEGER NOT NULL DEFAULT 0",
+            "discovery_limit": "INTEGER",
         }
         for column, definition in campaign_additions.items():
             if column not in campaign_columns:
@@ -81,6 +82,10 @@ def init_db():
         supplier_columns = {row[1] for row in c.execute("PRAGMA table_info(suppliers)")}
         if "supplier_emails" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN supplier_emails TEXT NOT NULL DEFAULT '[]'")
+        if "listing_page" not in supplier_columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN listing_page INTEGER")
+        if "listing_product" not in supplier_columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN listing_product TEXT")
         if "processed_at" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN processed_at TEXT NOT NULL DEFAULT ''")
 
@@ -112,11 +117,15 @@ def campaign(campaign_id: str):
         return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
 
 
+_UNCHANGED = object()
+
+
 def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: str, *,
                           name: str | None = None, product: str | None = None,
                           show_browser: bool | None = None, auto_submit_authorized: bool | None = None,
                           auto_submit_confirmed: bool = False, expected_product: str | None = None,
-                          expected_auto_submit_authorized: bool | None = None):
+                          expected_auto_submit_authorized: bool | None = None,
+                          discovery_limit: int | None | object = _UNCHANGED):
     """Atomically edit inquiry details while preserving all historical supplier records."""
     with connect() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -134,10 +143,11 @@ def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: 
         will_auto_enable = bool(new_auto and new_submission and not was_auto_enabled)
         if will_auto_enable and not auto_submit_confirmed:
             raise ValueError("Enabling automatic sending needs explicit confirmation. Reopen the edit form and confirm the change.")
+        new_limit = old["discovery_limit"] if discovery_limit is _UNCHANGED else discovery_limit
         product_changed = new_product != old["product"]
-        c.execute("""UPDATE campaigns SET name=?,product=?,target_count=?,inquiry_message=?,show_browser=?,
+        c.execute("""UPDATE campaigns SET name=?,product=?,target_count=?,inquiry_message=?,show_browser=?,discovery_limit=?,
                      auto_submit_authorized=?,submission_authorized=?,updated_at=? WHERE id=?""",
-                  (new_name, new_product, target_count, inquiry_message, int(new_visible), int(new_auto),
+                  (new_name, new_product, target_count, inquiry_message, int(new_visible), new_limit, int(new_auto),
                    int(new_submission), now(), campaign_id))
         rows = c.execute("""SELECT id,form_map FROM suppliers WHERE campaign_id=?
                             AND status NOT IN ('SUBMITTED','SUBMISSION_UNCONFIRMED')
@@ -158,6 +168,7 @@ def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: 
                           (json.dumps(fields, ensure_ascii=False), now(), row["id"]))
         stale_count = 0
         if product_changed:
+            c.execute("UPDATE suppliers SET listing_page=NULL,listing_product=NULL WHERE campaign_id=?", (campaign_id,))
             cur = c.execute("""UPDATE suppliers SET status='SEARCH_CHANGED',
                 stage='Search phrase changed; rediscovery required before preparation or sending',
                 attempts=0,updated_at=? WHERE campaign_id=? AND COALESCE(submission_timestamp,'')=''

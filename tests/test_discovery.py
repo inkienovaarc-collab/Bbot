@@ -7,10 +7,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError
 from app import db
-from app.engine import (_advance_supplier_page, _choose_supplier_work, _collect_supplier_pages, _listing_supplier_name, _profile_key,
+from app.engine import (_add_saved_listing_hints, _advance_supplier_page, _choose_supplier_work, _collect_supplier_pages, _listing_supplier_name, _profile_key,
                         _same_supplier_results_route, _supplier_result_rows, _next_supplier_control,
                         _navigate_to_supplier_page)
-from app.main import CampaignEdit, CampaignIn, create_campaign
+from app.main import CampaignEdit, CampaignIn, create_campaign, edit_campaign
 
 FIRST = 'https://www.made-in-china.com/companysearch.do?word=tractor&page=1'
 
@@ -90,6 +90,71 @@ class SupplierDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(db.suppliers('c1')),210)
         self.assertEqual(result[_profile_key(row(150)['profile_url'])],1)
         self.assertEqual(result[_profile_key(row(210)['profile_url'])],2)
+
+    def test_limit_stops_mid_page_deduplicates_and_resumes_after_raise(self):
+        def row(n): return {'name':f'Supplier {n}', 'profile_url':f'https://vendor{n}.en.made-in-china.com', 'profile_link_index':n}
+        pages = [[row(1), row(2)], [row(2), row(3), row(4), row(5)], [row(6)]]
+        with db.connect() as c: c.execute("UPDATE campaigns SET discovery_limit=3 WHERE id='c1'")
+        page = MagicMock(); page.url = FIRST; page.index = 0
+        async def rows(p): return pages[p.index]
+        async def advance(p, first):
+            if p.index == len(pages)-1: return False
+            p.index += 1; return True
+        with patch('app.engine._supplier_result_rows', side_effect=rows), patch('app.engine._advance_supplier_page', side_effect=advance) as next_page, patch('app.engine._challenge', new_callable=AsyncMock, return_value=False):
+            result = asyncio.run(_collect_supplier_pages(page,'c1',FIRST))
+            self.assertEqual(len(db.suppliers('c1')),3)
+            self.assertEqual(set(result), {_profile_key(row(n)['profile_url']) for n in (1,2,3)})
+            self.assertEqual(next_page.await_count,1)
+            # Resuming at capacity does not add or paginate; a stored page hint
+            # remains available for live re-identification during processing.
+            page.index = 0; next_page.reset_mock()
+            result = asyncio.run(_collect_supplier_pages(page,'c1',FIRST))
+            next_page.assert_not_awaited()
+            _add_saved_listing_hints(result, db.suppliers('c1'), 'tractor tyre')
+            self.assertEqual(result[_profile_key(row(3)['profile_url'])],1)
+            with db.connect() as c: c.execute("UPDATE campaigns SET discovery_limit=5 WHERE id='c1'")
+            page.index = 0; next_page.reset_mock()
+            asyncio.run(_collect_supplier_pages(page,'c1',FIRST))
+            self.assertEqual([s['name'] for s in db.suppliers('c1')], [f'Supplier {n}' for n in range(1,6)])
+            self.assertEqual(next_page.await_count,1)
+            with db.connect() as c: c.execute("UPDATE campaigns SET discovery_limit=2 WHERE id='c1'")
+            page.index=0; next_page.reset_mock()
+            asyncio.run(_collect_supplier_pages(page,'c1',FIRST))
+            self.assertEqual(len(db.suppliers('c1')),5)
+            next_page.assert_not_awaited()
+            # Removing the cap resumes all-page discovery.
+            with db.connect() as c: c.execute("UPDATE campaigns SET discovery_limit=NULL WHERE id='c1'")
+            page.index=0
+            asyncio.run(_collect_supplier_pages(page,'c1',FIRST))
+            self.assertEqual(len(db.suppliers('c1')),6)
+
+    def test_saved_hints_are_not_reused_across_search_change(self):
+        row={'name':'Supplier', 'profile_url':'https://vendor.en.made-in-china.com', 'profile_link_index':0}
+        page=MagicMock(); page.url=FIRST
+        with patch('app.engine._supplier_result_rows', new_callable=AsyncMock, return_value=[row]), patch('app.engine._advance_supplier_page', new_callable=AsyncMock, return_value=False), patch('app.engine._challenge', new_callable=AsyncMock, return_value=False):
+            asyncio.run(_collect_supplier_pages(page,'c1',FIRST))
+        supplier=db.suppliers('c1')[0]; hints={}
+        _add_saved_listing_hints(hints,[supplier],'other product'); self.assertFalse(hints)
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='PAUSED' WHERE id='c1'")
+        asyncio.run(edit_campaign('c1', CampaignEdit(product='other product',target_count=1,inquiry_message='Please quote.')))
+        supplier=db.suppliers('c1')[0]
+        self.assertEqual(supplier['status'],'SEARCH_CHANGED')
+        self.assertIsNone(supplier['listing_page'])
+        hints={}; _add_saved_listing_hints(hints,[supplier],'other product'); self.assertFalse(hints)
+
+    def test_limit_create_edit_validation_and_legacy_edits(self):
+        args=dict(name='Test',product='tyres',company='Buyer',target_count=2,inquiry_message='Please quote.')
+        self.assertEqual(create_campaign(CampaignIn(**args,discovery_limit=400))['discovery_limit'],400)
+        self.assertIsNone(create_campaign(CampaignIn(**args))['discovery_limit'])
+        for n in (0,-1):
+            with self.assertRaises(ValidationError): CampaignIn(**args,discovery_limit=n)
+            with self.assertRaises(ValidationError): CampaignEdit(target_count=1,inquiry_message='Please quote.',discovery_limit=n)
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='PAUSED',discovery_limit=10 WHERE id='c1'")
+        self.assertEqual(asyncio.run(edit_campaign('c1',CampaignEdit(target_count=1,inquiry_message='Please quote.')))['discovery_limit'],10)
+        self.assertEqual(asyncio.run(edit_campaign('c1',CampaignEdit(target_count=1,inquiry_message='Please quote.',discovery_limit=5)))['discovery_limit'],5)
+        self.assertIsNone(asyncio.run(edit_campaign('c1',CampaignEdit(target_count=1,inquiry_message='Please quote.',discovery_limit=None)))['discovery_limit'])
+        html=(Path(__file__).resolve().parents[1] / 'app/static/index.html').read_text()
+        self.assertEqual(html.count('name="discovery_limit"'),2)
 
     def test_repeated_page_stops_instead_of_looping(self):
         row = {'name':'Supplier A', 'profile_url':'https://supplier.en.made-in-china.com', 'profile_link_index':0}

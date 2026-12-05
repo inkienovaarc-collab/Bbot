@@ -27,6 +27,7 @@ class CampaignIn(BaseModel):
     product: str = Field(min_length=2, max_length=200)
     specs: str = Field(default="", max_length=2000)
     target_count: int = Field(ge=1)
+    discovery_limit: Optional[int] = Field(default=None, ge=1)
     location: str = Field(default="", max_length=150)
     moq: str = Field(default="", max_length=250)
     requirements: str = Field(default="", max_length=1500)
@@ -57,6 +58,7 @@ class CampaignEdit(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=100)
     product: Optional[str] = Field(default=None, min_length=2, max_length=200)
     target_count: int = Field(ge=1)
+    discovery_limit: Optional[int] = Field(default=None, ge=1)
     inquiry_message: str = Field(min_length=5, max_length=5000)
     show_browser: Optional[bool] = None
     auto_submit_authorized: Optional[bool] = None
@@ -105,10 +107,10 @@ def create_campaign(payload: CampaignIn):
     created = db.now()
     contact_name = payload.contact_name.strip() or (f"{payload.first_name.strip()} {payload.last_name.strip()}".strip() if payload.first_name.strip() and payload.last_name.strip() else "")
     with db.connect() as c:
-        c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,location,moq,requirements,company,contact_name,reply_email,phone,country,
+        c.execute("""INSERT INTO campaigns(id,name,product,specs,target_count,discovery_limit,location,moq,requirements,company,contact_name,reply_email,phone,country,
         first_name,last_name,job_title,address,address2,city,region,postal_code,website,email_verified,phone_verified,
         inquiry_message,purchasing_info,submission_authorized,auto_submit_authorized,show_browser,state,stage,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.location,payload.moq,payload.requirements,payload.company,contact_name,payload.reply_email,payload.phone,payload.country,
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (cid,payload.name,payload.product,payload.specs,payload.target_count,payload.discovery_limit,payload.location,payload.moq,payload.requirements,payload.company,contact_name,payload.reply_email,payload.phone,payload.country,
         payload.first_name,payload.last_name,payload.job_title,payload.address,payload.address2,payload.city,payload.region,payload.postal_code,payload.website,int(payload.email_verified),int(bool(payload.phone.strip())),
         payload.inquiry_message,payload.purchasing_info,int(payload.submission_authorized or payload.auto_submit_authorized),int(payload.auto_submit_authorized),int(payload.show_browser),"CREATED","Campaign saved",created,created))
     db.log(cid, "Campaign created and persisted", "CREATED")
@@ -148,7 +150,8 @@ async def edit_campaign(cid: str, payload: CampaignEdit):
                                  auto_submit_authorized=payload.auto_submit_authorized,
                                  auto_submit_confirmed=payload.auto_submit_confirmed,
                                  expected_product=payload.expected_product,
-                                 expected_auto_submit_authorized=payload.expected_auto_submit_authorized)
+                                 expected_auto_submit_authorized=payload.expected_auto_submit_authorized,
+                                 **({"discovery_limit": payload.discovery_limit} if "discovery_limit" in payload.model_fields_set else {}))
     except ValueError as e: raise HTTPException(409, str(e))
     return db.campaign(cid)
 
