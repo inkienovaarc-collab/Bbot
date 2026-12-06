@@ -90,3 +90,7 @@ An intercepted form with an input named `id` verifies real form attributes rathe
 ## Campaign view navigation
 
 The intercepted browser fixture verifies refreshing a campaign, opening its URL directly, Back/Forward and in-app navigation, missing or deleted campaigns, recovery after a temporary API error, and changing views while an earlier request is pending. Only local mocked API requests are used; refresh/navigation does not start a campaign, retry a supplier or submit an inquiry.
+
+## Saved-site campaign restart
+
+Offline mocked tests verify that restart preserves saved URLs, contacts and form evidence; opens the external inquiry or Contact Us page first; falls back only within the saved supplier website; marks missing, unsafe or unverified sites for manual attention; and never opens Made-in-China. They also cover empty/missing scopes, target limits, protected and changed-search records, send-attempt races, duplicate identities, and stop/resume with a durable remaining scope. Auto-send authorization and live verification protections remain unchanged. No live supplier retries or inquiries are used for these tests.

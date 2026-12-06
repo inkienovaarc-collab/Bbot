@@ -578,7 +578,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
 
     def test_restart_campaign_resets_only_unsent_records_and_preserves_attempted_or_gated_suppliers(self):
         with db.connect() as c:
-            c.execute("UPDATE campaigns SET state='COMPLETED' WHERE id='c1'")
+            c.execute("UPDATE campaigns SET state='COMPLETED',target_count=10 WHERE id='c1'")
             rows = [
                 ("Retry me", "DISCOVERED", "", 2),
                 ("Already sent", "SUBMITTED", db.now(), 1),
@@ -602,8 +602,10 @@ Unlabeled marketing copy that must not be treated as contact data."""
         suppliers = {s["name"]:s for s in db.suppliers("c1")}
         self.assertEqual(suppliers["Retry me"]["status"], "DISCOVERED")
         self.assertEqual(suppliers["Retry me"]["attempts"], 0)
-        self.assertEqual(suppliers["Retry me"]["website_url"], "")
-        self.assertEqual(suppliers["Retry me"]["supplier_emails"], [])
+        self.assertEqual(suppliers["Retry me"]["website_url"], "https://vendor.example")
+        self.assertEqual(suppliers["Retry me"]["supplier_emails"][0]["email"], "sales@vendor.example")
+        self.assertEqual(suppliers["Retry me"]["form_map"], {"email": {}})
+        self.assertTrue(campaign["restart_site_only"])
         for name in ("Already sent", "Uncertain send", "Needs human verification", "Preparation issue", "Skipped"):
             self.assertNotEqual(suppliers[name]["status"], "DISCOVERED")
         self.assertTrue(suppliers["Already sent"]["submission_timestamp"])

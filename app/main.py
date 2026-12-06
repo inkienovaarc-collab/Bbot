@@ -246,7 +246,7 @@ async def retry_selected(cid: str, payload: RetrySelection):
     with db.connect() as conn:
         # A new selection must not inherit an interrupted run's manual-action exception.
         conn.execute("UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=? AND retry_unobserved=1 AND id IN (SELECT value FROM json_each(?))", (cid, json.dumps(ids)))
-        conn.execute("UPDATE campaigns SET retry_selection=?,state='RUNNING',error='',stage='Selected retry queued',updated_at=? WHERE id=?", (json.dumps(ids), db.now(), cid))
+        conn.execute("UPDATE campaigns SET retry_selection=?,restart_site_only=0,state='RUNNING',error='',stage='Selected retry queued',updated_at=? WHERE id=?", (json.dumps(ids), db.now(), cid))
     TASKS[cid] = asyncio.create_task(run_campaign(cid, ids), name=f"bbot-selected-{cid}")
     db.log(cid, f"Selected retry queued for {len(selected)} supplier(s) only. Recorded Send clicks remain protected. Manual-action rows without a recorded click may retry even with uncertain history; duplicate inquiries are possible. Automatic sending follows campaign authorization.", "RETRY", "WARNING")
     return {"state":"RUNNING", "selected_suppliers": ids}
@@ -259,11 +259,13 @@ async def restart(cid: str):
     if worker_active(cid):
         raise HTTPException(409, "Wait for the current campaign worker to finish before restarting")
     await close_prepared_sessions_for_campaign(cid)
+    if campaign_has_review_activity(cid, [s['id'] for s in db.suppliers(cid)]):
+        raise HTTPException(409, "Wait for active supplier review operations to finish before restarting.")
     restarted, reset_count, protected_count = db.restart_campaign(cid)
     if not restarted:
         raise HTTPException(409, "Only completed, failed, or stopped campaigns can be restarted; pause or stop an active run first")
     await start_worker(cid)
-    db.log(cid, f"Campaign restarted. Reset {reset_count} unsent supplier record(s); preserved {protected_count} submitted, uncertain, skipped, or verification-required record(s). If automatic sending is enabled, eligible suppliers may be sent inquiries during this run.", "RESTART", "WARNING")
+    db.log(cid, f"Campaign restarted from saved supplier sites, without Made-in-China discovery. Reset {reset_count} unsent supplier record(s); preserved {protected_count} protected record(s). The campaign target limits this run. Missing or unverified sites require manual attention. If automatic sending is enabled, eligible suppliers may be sent inquiries.", "RESTART", "WARNING")
     return {"state": "RUNNING", "reset_suppliers": reset_count, "preserved_suppliers": protected_count}
 
 
