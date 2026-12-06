@@ -39,22 +39,32 @@ def _safe_public_url(url: str) -> bool:
     except Exception: return False
 
 
-async def _public_dns(url: str) -> bool:
-    """Fail closed if a DNS name resolves to any non-public address."""
-    if not _safe_public_url(url): return False
+async def _public_dns_reason(url: str) -> str:
+    """Return a safe reason code without exposing DNS records or URL query strings."""
+    if not _safe_public_url(url): return 'unsafe_url'
     host = urlparse(url).hostname or ''
     try:
         records = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM), timeout=5)
-        return bool(records) and all(ipaddress.ip_address(record[4][0].split('%')[0]).is_global for record in records)
+        if not records: return 'dns_no_records'
+        if not all(ipaddress.ip_address(record[4][0].split('%')[0]).is_global for record in records): return 'dns_non_public_address'
+        return ''
+    except asyncio.TimeoutError:
+        return 'dns_timeout'
     except Exception:
-        return False
+        return 'dns_resolution_failed'
+
+
+async def _public_dns(url: str) -> bool:
+    return not bool(await _public_dns_reason(url))
 
 
 async def _guard_route(route):
-    if not await _public_dns(route.request.url):
+    reason = await _public_dns_reason(route.request.url)
+    if reason:
         await route.abort("blockedbyclient")
     else:
         await route.continue_()
+    return reason
 
 
 async def _block_websocket(socket_route):
@@ -545,17 +555,35 @@ _PROTECTED_SUPPLIER_STATUSES = {"WEBSITE_REVIEW_REQUIRED", "PREPARED_FOR_REVIEW"
 
 
 
+def _has_observed_click(attempts: list[dict]) -> bool:
+    return any(a.get('click_state') == 'observed' for a in attempts)
+
+
+def _has_legacy_recorded_click(supplier: dict) -> bool:
+    evidence = (supplier.get('submission_confirmation') or '').casefold()
+    return any(phrase in evidence for phrase in ('bbot send click completed', 'manual send click observed'))
+
+
+def _retry_override_active(supplier: dict) -> bool:
+    """A manual-action exception is valid only within its durable selected run."""
+    if not supplier.get('retry_unobserved') or _has_legacy_recorded_click(supplier): return False
+    campaign = db.campaign(supplier['campaign_id'])
+    if not campaign or campaign.get('state') not in ('RUNNING', 'PAUSED'): return False
+    try: selected = json.loads(campaign.get('retry_selection') or 'null')
+    except (ValueError, TypeError): return False
+    if not isinstance(selected, list) or supplier['id'] not in selected: return False
+    return not _has_observed_click(db.send_attempts(supplier['campaign_id']).get(supplier['id'], []))
+
+
 def selected_retry_reason(supplier: dict, attempts: list[dict]) -> str:
-    """Only untouched, safely re-identifiable records can be selected for retry."""
-    if supplier.get("submission_timestamp") or attempts or supplier.get("status") in ("SUBMITTED", "SUBMISSION_UNCONFIRMED"):
-        return "A send was attempted or observed; inspect it before further outreach."
+    """Manual-action rows may retry without a recorded click; other protections remain."""
     status = supplier.get("status", "")
-    if status == "MANUAL_ACTION_REQUIRED":
-        meta = (supplier.get("form_map") or {}).get("__form__") or {}
-        if (supplier.get("stage") != "Automatic preparation stopped; manual attention required"
-                or meta.get("review_session_open") or meta.get("review_restore_status") or meta.get("verification_required")):
-            return "Manual review may have exposed site controls; inspect the supplier before further outreach."
-    elif status not in _RETRYABLE_SUPPLIER_STATUSES:
+    if _has_observed_click(attempts) or _has_legacy_recorded_click(supplier):
+        return "A Send click was recorded; this supplier cannot be retried automatically."
+    manual_exception = status == "MANUAL_ACTION_REQUIRED" or (status in _RETRYABLE_SUPPLIER_STATUSES and _retry_override_active(supplier))
+    if not manual_exception and (supplier.get("submission_timestamp") or attempts or status in ("SUBMITTED", "SUBMISSION_UNCONFIRMED")):
+        return "A send was attempted or observed; inspect it before further outreach."
+    if not manual_exception and status not in _RETRYABLE_SUPPLIER_STATUSES:
         return "This record is protected or requires human review before retrying."
     if not _safe_public_url(supplier.get("profile_url", "")) or not _profile_url(supplier.get("profile_url", "")):
         return "A safely identifiable Made-in-China supplier profile is required."
@@ -1108,7 +1136,7 @@ async def _run_website_search_fallback(context, campaign_id: str, supplier_ids: 
     for offset in range(0, len(supplier_ids), website_search.BATCH_SIZE):
         if not await _discovery_can_continue(campaign_id): return
         group = [db.get_supplier(sid) for sid in supplier_ids[offset:offset+website_search.BATCH_SIZE]]
-        group = [s for s in group if s and s['status'] == 'WEBSITE_NOT_FOUND' and not s.get('submission_timestamp')]
+        group = [s for s in group if s and s['status'] == 'WEBSITE_NOT_FOUND' and (not s.get('submission_timestamp') or _retry_override_active(s))]
         if not group: continue
         try:
             results = await website_search.search_batch(group)
@@ -1182,6 +1210,19 @@ def _saved_retry_site(supplier: dict) -> bool:
                 (not source or source in ("made-in-china profile website link", "tavily search; corroborated site")))
 
 
+def _navigation_failure_reason(exc: Exception, blocks: list[tuple[str, str]]) -> str:
+    if blocks:
+        reason, origin = blocks[-1]
+        messages = {'different_site':'top-level navigation left the saved supplier site',
+                    'unsafe_url':'navigation URL was not safe and public',
+                    'dns_no_records':'DNS returned no addresses', 'dns_non_public_address':'DNS resolved to a non-public address',
+                    'dns_timeout':'DNS lookup timed out', 'dns_resolution_failed':'DNS resolution failed'}
+        return messages.get(reason, 'navigation was blocked by a safety guard') + (f' ({origin})' if origin else '')
+    error = str(exc)
+    match = re.search(r'net::(ERR_[A-Z_]+)', error)
+    return ('browser navigation ' + match.group(1)) if match else ('browser navigation failed (' + type(exc).__name__ + ')')
+
+
 async def _retry_saved_site(context, campaign_id: str, supplier: dict):
     """Retry on the saved site only, with guarded top-level navigation and a fresh form scan."""
     sid = supplier['id']
@@ -1197,11 +1238,17 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
         except Exception:
             # An early popup navigation may not have an accessible frame yet.
             top_navigation = request.is_navigation_request()
-        if top_navigation and (not _safe_public_url(request.url) or _is_mic(request.url) or not _same_supplier_site(request.url, host)):
-            blocked.append(request.url)
+        if top_navigation and not _safe_public_url(request.url):
+            blocked.append(('unsafe_url', _diagnostic_origin(request.url)))
             await route.abort('blockedbyclient')
             return
-        await _guard_route(route)
+        if top_navigation and (_is_mic(request.url) or not _same_supplier_site(request.url, host)):
+            blocked.append(('different_site', _diagnostic_origin(request.url)))
+            await route.abort('blockedbyclient')
+            return
+        reason = await _guard_route(route)
+        if top_navigation and isinstance(reason, str) and reason:
+            blocked.append((reason, _diagnostic_origin(request.url)))
     def record_response(response):
         try:
             request = response.request
@@ -1223,9 +1270,11 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
                 response = await _safe_goto(page, saved)
                 opened = True
             except Exception as exc:
-                if blocked or (page.url and page.url != 'about:blank' and not _same_supplier_site(page.url, host)):
+                if any(reason == 'different_site' for reason, _ in blocked) or (page.url and page.url != 'about:blank' and not _same_supplier_site(page.url, host)):
                     raise RuntimeError('Saved contact navigation left the supplier site; stopped safely') from exc
-                db.log(campaign_id, f'Saved contact page could not be opened; checking the saved supplier website: {type(exc).__name__}', 'RETRY', 'WARNING', sid)
+                detail = _navigation_failure_reason(exc, blocked)
+                db.log(campaign_id, f'Saved contact page could not be opened ({detail}); checking the saved supplier website.', 'RETRY', 'WARNING', sid)
+                blocked.clear()
             if opened:
                 if blocked or not _safe_public_url(page.url) or not _same_supplier_site(page.url, host) or _is_mic(page.url):
                     raise RuntimeError('Saved contact navigation left the supplier site; stopped safely')
@@ -1240,7 +1289,10 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
                 db.log(campaign_id, 'Saved contact page unavailable or no form found; checking the saved supplier website.', 'RETRY', 'WARNING', sid)
         elif saved:
             db.log(campaign_id, 'Saved contact URL is unsafe or outside the saved supplier site; checking only the saved website.', 'RETRY', 'WARNING', sid)
-        response = await _safe_goto(page, website)
+        try:
+            response = await _safe_goto(page, website)
+        except Exception as exc:
+            raise RuntimeError('Saved supplier website navigation stopped: ' + _navigation_failure_reason(exc, blocked)) from exc
         if blocked or not _safe_public_url(page.url) or _is_mic(page.url) or not _same_supplier_site(page.url, host):
             raise RuntimeError('Saved website navigation left the supplier site; stopped safely')
         if response is not None and response.status >= 400 and not await _challenge(page):
@@ -1253,6 +1305,34 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
         for p in list(context.pages):
             try: await p.close()
             except Exception: pass
+
+
+def _claim_selected_supplier(campaign_id: str, supplier: dict, stage: str) -> bool:
+    """Claim atomically; only a selected manual-action row may allow unobserved history."""
+    sid = supplier['id']
+    manual = supplier['status'] == 'MANUAL_ACTION_REQUIRED' or _retry_override_active(supplier)
+    with db.connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        cur = conn.execute("""UPDATE suppliers SET status=?,stage=?,error='',attempts=attempts+1,updated_at=?,
+                retry_unobserved=CASE WHEN ? THEN 1 ELSE 0 END
+             WHERE id=? AND campaign_id=? AND status=? AND updated_at=? AND COALESCE(stage,'')=? AND attempts=?
+               AND COALESCE(website_url,'')=? AND COALESCE(website_source,'')=? AND COALESCE(inquiry_form_url,'')=?
+               AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=? AND click_state='observed')
+               AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%'
+               AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%'
+               AND (? OR (COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=?)))
+               AND EXISTS (SELECT 1 FROM campaigns WHERE id=? AND state='RUNNING')""",
+             ('WEBSITE_FOUND' if stage == 'Opening saved supplier site' else 'PROFILE_OPENED',stage,db.now(),manual,
+              sid,campaign_id,supplier['status'],supplier['updated_at'],supplier.get('stage') or '',supplier.get('attempts',0),
+              supplier.get('website_url') or '',supplier.get('website_source') or '',supplier.get('inquiry_form_url') or '',sid,manual,sid,campaign_id))
+        if not cur.rowcount: return False
+        if manual and supplier.get('submission_timestamp'):
+            # Preserve pre-ledger legacy evidence before a new attempt updates the current outcome.
+            conn.execute("""INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation)
+                SELECT ?,?,'legacy','uncertain','unconfirmed',?,? WHERE NOT EXISTS
+                (SELECT 1 FROM send_attempts WHERE supplier_id=? AND timestamp=? AND confirmation=?)""",
+                (campaign_id,sid,supplier['submission_timestamp'],supplier.get('submission_confirmation') or '',sid,supplier['submission_timestamp'],supplier.get('submission_confirmation') or ''))
+    return True
 
 
 async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[int] | None:
@@ -1272,18 +1352,8 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
             db.log(campaign_id, f'Selected retry skipped supplier #{sid}: {rejected.get(sid, "saved website changed")}', 'RETRY', 'WARNING', sid)
             continue
         supplier = eligible[0]
-        with db.connect() as conn:
-            cur = conn.execute("""UPDATE suppliers SET status='WEBSITE_FOUND',stage='Opening saved supplier site',error='',attempts=attempts+1,updated_at=?
-                 WHERE id=? AND campaign_id=? AND status=? AND updated_at=? AND COALESCE(stage,'')=? AND attempts=?
-                 AND COALESCE(website_url,'')=? AND COALESCE(website_source,'')=? AND COALESCE(inquiry_form_url,'')=? AND COALESCE(submission_timestamp,'')=''
-                 AND (status!='MANUAL_ACTION_REQUIRED' OR (stage='Automatic preparation stopped; manual attention required'
-                      AND NOT COALESCE(json_extract(form_map,'$.__form__.review_session_open'),0)
-                      AND COALESCE(json_extract(form_map,'$.__form__.review_restore_status'),'')=''
-                      AND NOT COALESCE(json_extract(form_map,'$.__form__.verification_required'),0)))
-                 AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=?)
-                 AND EXISTS (SELECT 1 FROM campaigns WHERE id=? AND state='RUNNING')""",
-                 (db.now(), sid, campaign_id, supplier['status'], supplier['updated_at'], supplier.get('stage') or '', supplier.get('attempts', 0), supplier.get('website_url') or '', supplier.get('website_source') or '', supplier.get('inquiry_form_url') or '', sid, campaign_id))
-        if not cur.rowcount:
+        claimed = _claim_selected_supplier(campaign_id, supplier, 'Opening saved supplier site')
+        if not claimed:
             db.log(campaign_id, f'Selected retry skipped supplier #{sid}: record or campaign changed', 'RETRY', 'WARNING', sid)
             continue
         try:
@@ -1301,7 +1371,10 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
 
 async def _finish_selected_retry(campaign_id: str):
     with db.connect() as conn:
+        scope = conn.execute("SELECT retry_selection FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         result = conn.execute("UPDATE campaigns SET state='COMPLETED',retry_selection=NULL,error='',updated_at=? WHERE id=? AND state NOT IN ('STOPPED','PAUSED')", (db.now(), campaign_id))
+        if result.rowcount and scope and scope['retry_selection']:
+            conn.execute("UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=? AND retry_unobserved=1 AND id IN (SELECT value FROM json_each(?))", (campaign_id, scope['retry_selection']))
     if result.rowcount: db.log(campaign_id, 'Selected supplier retry finished.', 'COMPLETE')
 
 
@@ -1437,12 +1510,8 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
                         if not eligible:
                             db.log(campaign_id, f"Selected retry skipped supplier #{sid}: {rejected.get(sid, 'record changed')}", "RETRY", "WARNING", sid)
                             continue
-                        with db.connect() as conn:
-                            cur = conn.execute("""UPDATE suppliers SET status='PROFILE_OPENED',stage=?,error='',attempts=attempts+1,updated_at=?
-                                  WHERE id=? AND campaign_id=? AND status=? AND COALESCE(submission_timestamp,'')=''
-                                  AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=?)""",
-                                  (changes['stage'], db.now(), sid, campaign_id, eligible[0]['status'], sid))
-                        if not cur.rowcount:
+                        claimed_row = _claim_selected_supplier(campaign_id, eligible[0], changes['stage'])
+                        if not claimed_row:
                             db.log(campaign_id, f"Selected retry skipped supplier #{sid}: record changed during re-identification", "RETRY", "WARNING", sid)
                             continue
                     else:
@@ -1965,7 +2034,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
         db.update_supplier(supplier_id, status=restored, stage="Review browser session ended; prepare again if eligible")
         s = db.get_supplier(supplier_id)
-    if s.get("submission_timestamp"):
+    if s.get("submission_timestamp") and not _retry_override_active(s):
         raise ValueError("An attempted inquiry cannot be prepared automatically or retried")
     if s["status"] not in ("INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED"):
         raise ValueError(f"Supplier form is not eligible for preparation (status: {s['status']})")
@@ -2463,7 +2532,8 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
             # is conservatively unconfirmed and cannot be retried automatically.
             with db.connect() as conn:
                 condition = " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND c.submission_authorized=1 AND c.auto_submit_authorized=1)" if automatic else " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.submission_authorized=1)"
-                cur = conn.execute("UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=?,stage='Send attempted; outcome not yet known',updated_at=? WHERE id=? AND status='PREPARED_FOR_REVIEW' AND COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=suppliers.id)" + condition, (db.now(), db.now(), supplier_id))
+                retry_condition = " OR (retry_unobserved=1 AND EXISTS (SELECT 1 FROM campaigns c, json_each(c.retry_selection) j WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND j.value=suppliers.id))" if automatic else ""
+                cur = conn.execute("UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=CASE WHEN COALESCE(submission_timestamp,'')='' THEN ? ELSE submission_timestamp END,stage='Send attempted; outcome not yet known',updated_at=? WHERE id=? AND status='PREPARED_FOR_REVIEW' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=suppliers.id AND click_state='observed') AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%' AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%' AND ((COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=suppliers.id))" + retry_condition + ")" + condition, (db.now(), db.now(), supplier_id))
                 if cur.rowcount != 1: raise ValueError("Campaign stopped or authorization changed, or supplier was already attempted; no click was made")
                 cur = conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'bbot','uncertain','unconfirmed',?)", (c["id"], supplier_id, db.now()))
                 attempt_id = cur.lastrowid
@@ -2480,7 +2550,7 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
             if current.get("status") == "SUBMITTED":
                 db.log(c["id"], "A recorded Send click remains protected; no automatic retry will occur.", "SUBMIT", "WARNING", supplier_id)
                 await _close_prepared_session(supplier_id)
-            elif clicked or current.get("submission_timestamp"):
+            elif clicked or (current.get("submission_timestamp") and not _retry_override_active(current)):
                 db.update_supplier(supplier_id, status="SUBMISSION_UNCONFIRMED", error=str(exc)[:600], stage="Send outcome requires manual review")
                 db.log(c["id"], f"Post-approval send outcome requires manual review; it will not be retried: {exc}", "SUBMIT", "ERROR", supplier_id)
                 await _close_prepared_session(supplier_id)
@@ -2488,7 +2558,7 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                 # No click occurred, so it is safe to require a fresh prepare/review; never silently send on retry.
                 restore_status = ("HUMAN_VERIFICATION_REQUIRED" if "human verification" in str(exc).lower() else
                                   "MANUAL_ACTION_REQUIRED" if automatic else (meta.get("detected_status") or "INQUIRY_FORM_FOUND"))
-                db.update_supplier(supplier_id, status=restore_status, submission_timestamp="", error=str(exc)[:600], stage="Send checks stopped before click; manual attention required" if automatic else "Approval checks failed before click; review and prepare again")
+                db.update_supplier(supplier_id, status=restore_status, error=str(exc)[:600], stage="Send checks stopped before click; manual attention required" if automatic else "Approval checks failed before click; review and prepare again")
                 db.log(c["id"], f"Bbot send checks stopped before its submit click; manual site actions may not be fully tracked: {exc}", "SUBMIT", "WARNING", supplier_id)
                 await _close_prepared_session(supplier_id)
         return db.get_supplier(supplier_id)
@@ -2506,7 +2576,7 @@ async def _wait_for_auto_campaign(campaign_id: str) -> bool:
 async def automatic_submit_supplier(supplier_id: int):
     """Process one eligible supplier only under explicit campaign auto-send authorization."""
     supplier = db.get_supplier(supplier_id)
-    if not supplier or supplier["status"] != "INQUIRY_FORM_FOUND" or supplier.get("submission_timestamp"):
+    if not supplier or supplier["status"] != "INQUIRY_FORM_FOUND" or (supplier.get("submission_timestamp") and not _retry_override_active(supplier)):
         return supplier
     campaign_id = supplier["campaign_id"]
     if not await _wait_for_auto_campaign(campaign_id): return supplier
@@ -2525,7 +2595,7 @@ async def automatic_submit_supplier(supplier_id: int):
         return await submit_one(supplier_id, automatic=True)
     except Exception as exc:
         current = db.get_supplier(supplier_id)
-        if current and current["status"] not in ("SUBMITTED", "SUBMISSION_UNCONFIRMED") and not current.get("submission_timestamp"):
+        if current and current["status"] not in ("SUBMITTED", "SUBMISSION_UNCONFIRMED") and (not current.get("submission_timestamp") or _retry_override_active(current)):
             await _close_prepared_session(supplier_id)
             status = "HUMAN_VERIFICATION_REQUIRED" if current["status"] == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
             db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Automatic preparation stopped; manual attention required")
@@ -2536,7 +2606,7 @@ async def automatic_submit_supplier(supplier_id: int):
 async def prepare_discovered_supplier(supplier_id: int):
     """Prepare a newly detected safe form, irrespective of browser/send settings."""
     supplier = db.get_supplier(supplier_id)
-    if not supplier or supplier.get("submission_timestamp"): return supplier
+    if not supplier or (supplier.get("submission_timestamp") and not _retry_override_active(supplier)): return supplier
     campaign_id = supplier["campaign_id"]
     if not await _preparation_can_continue(campaign_id): return supplier
     campaign = db.campaign(campaign_id)
@@ -2549,7 +2619,7 @@ async def prepare_discovered_supplier(supplier_id: int):
     if supplier["status"] == "INQUIRY_FORM_FOUND" and campaign.get("auto_submit_authorized") and campaign.get("submission_authorized"):
         result = await automatic_submit_supplier(supplier_id)
         campaign = db.campaign(campaign_id)
-        if not (result and result.get("status") == "INQUIRY_FORM_FOUND" and not result.get("submission_timestamp") and
+        if not (result and result.get("status") == "INQUIRY_FORM_FOUND" and (not result.get("submission_timestamp") or _retry_override_active(result)) and
                 campaign and campaign.get("state") == "RUNNING" and
                 not (campaign.get("auto_submit_authorized") and campaign.get("submission_authorized"))):
             return result
@@ -2559,7 +2629,7 @@ async def prepare_discovered_supplier(supplier_id: int):
         return await prepare_one(supplier_id, background=True)
     except Exception as exc:
         current = db.get_supplier(supplier_id)
-        if current and not current.get("submission_timestamp"):
+        if current and (not current.get("submission_timestamp") or _retry_override_active(current)):
             status = "HUMAN_VERIFICATION_REQUIRED" if current["status"] == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
             db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Form could not be safely prepared; manual attention required")
             db.log(campaign_id, f"Form preparation stopped before any send; manual attention required: {exc}", "PREPARE", "WARNING", supplier_id)

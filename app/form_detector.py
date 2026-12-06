@@ -136,7 +136,8 @@ _DOM_SCAN = r"""() => {
    }
  }
  const selectorForRoot=(node, all)=>{
-   if (node.id) return {css:'#'+CSS.escape(node.id), index:0};
+   const id=attr(node,'id');
+   if (id) return {css:'#'+CSS.escape(id), index:0};
    const name=attr(node,'name');
    if (name && node.tagName==='FORM') return {css:'form[name='+JSON.stringify(name)+']', index:0};
    if (node.tagName==='FORM') return {css:'form', index:nthIndex(all,node)};
@@ -162,7 +163,7 @@ _DOM_SCAN = r"""() => {
    const form=nearestForm;
    const actionOwner=form || root;
    let action=attr(actionOwner,'action');
-   const sendCandidates=bs.filter(b=>/send|submit|inquiry|enquiry|quote|request|message/i.test((textOf(b)+' '+attr(b,'aria-label')+' '+attr(b,'value')).trim()));
+   const sendCandidates=bs.filter(b=>/send|submit|inquiry|enquiry|quote|request|message|contact\s+us/i.test((textOf(b)+' '+attr(b,'aria-label')+' '+attr(b,'value')).trim()));
    const submitButton=sendCandidates.find(b=>!b.disabled && attr(b,'aria-disabled')!=='true') || sendCandidates[0];
    const destinationFromButton=!!(submitButton && attr(submitButton,'formaction'));
    if (destinationFromButton) action=attr(submitButton,'formaction');

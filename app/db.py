@@ -98,6 +98,8 @@ def init_db():
             c.execute("ALTER TABLE suppliers ADD COLUMN website_source TEXT NOT NULL DEFAULT ''")
         if "website_evidence" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN website_evidence TEXT NOT NULL DEFAULT ''")
+        if "retry_unobserved" not in supplier_columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN retry_unobserved INTEGER NOT NULL DEFAULT 0")
         if "processed_at" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN processed_at TEXT NOT NULL DEFAULT ''")
 

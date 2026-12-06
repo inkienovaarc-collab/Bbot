@@ -61,13 +61,13 @@ class SelectedRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['retry_eligible'])
         with self.assertRaises(HTTPException): await retry_selected('c',RetrySelection(supplier_ids=[self.ids[0]]))
 
-    async def test_exposed_review_and_verification_are_protected_but_preclick_auto_failure_can_retry(self):
+    async def test_manual_action_rows_can_retry_after_review_but_verification_still_protected(self):
         db.update_supplier(self.ids[0],status='MANUAL_ACTION_REQUIRED',stage='Automatic preparation stopped; manual attention required')
         db.update_supplier(self.ids[1],status='MANUAL_ACTION_REQUIRED',stage='Review browser closed; manual actions may not be fully tracked')
         db.update_supplier(self.ids[2],status='HUMAN_VERIFICATION_REQUIRED')
         chosen,blocked=select_retry_work(db.suppliers('c'),db.send_attempts('c'),self.ids)
-        self.assertEqual([s['id'] for s in chosen],[self.ids[0]])
-        self.assertEqual(set(blocked),set(self.ids[1:]))
+        self.assertEqual([s['id'] for s in chosen],self.ids[:2])
+        self.assertEqual(set(blocked),{self.ids[2]})
 
     async def test_running_worker_or_review_session_prevents_queue(self):
         with patch('app.main.worker_active',return_value=True):
@@ -275,7 +275,7 @@ class SavedSiteRetryTests(unittest.IsolatedAsyncioTestCase):
             await _run_saved_retries(self.context,'c',[self.ids[0]])
         nav.assert_not_awaited(); self.assertEqual(db.get_supplier(self.ids[0])['status'],'SKIPPED')
 
-    async def test_manual_review_state_change_at_claim_blocks_direct_retry(self):
+    async def test_recorded_click_at_manual_claim_blocks_direct_retry(self):
         from app.engine import _run_saved_retries, select_retry_work as original
         sid=self.ids[0]
         db.update_supplier(sid,status='MANUAL_ACTION_REQUIRED',stage='Automatic preparation stopped; manual attention required',form_map={'__form__':{}})
@@ -285,8 +285,91 @@ class SavedSiteRetryTests(unittest.IsolatedAsyncioTestCase):
             calls+=1
             result=original(*args)
             if calls==2:
-                db.update_supplier(sid,form_map={'__form__':{'review_restore_status':'INQUIRY_FORM_FOUND'}})
+                with db.connect() as conn:
+                    conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c',?,'manual','observed','needs_attention',?)",(sid,db.now()))
             return result
         with patch('app.engine.select_retry_work',side_effect=race), patch('app.engine._retry_saved_site',new_callable=AsyncMock) as direct:
             await _run_saved_retries(self.context,'c',[sid])
         direct.assert_not_awaited(); self.assertEqual(db.get_supplier(sid)['attempts'],0)
+
+    async def test_manual_rows_without_recorded_click_eligible_even_with_uncertain_history(self):
+        sid=self.ids[0]
+        db.update_supplier(sid,status='MANUAL_ACTION_REQUIRED',stage='Review browser closed; manual actions may not be fully tracked',submission_timestamp='2026-01-01')
+        with db.connect() as conn:
+            conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c',?,'bbot','uncertain','unconfirmed',?)",(sid,db.now()))
+        chosen,blocked=select_retry_work(db.suppliers('c'),db.send_attempts('c'),[sid])
+        self.assertEqual([s['id'] for s in chosen],[sid]); self.assertFalse(blocked)
+        with db.connect() as conn:
+            conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c',?,'manual','observed','needs_attention',?)",(sid,db.now()))
+        chosen,blocked=select_retry_work(db.suppliers('c'),db.send_attempts('c'),[sid])
+        self.assertFalse(chosen); self.assertIn('click was recorded',blocked[sid])
+
+    async def test_dns_and_redirect_navigation_diagnostics_do_not_expose_queries(self):
+        from app.engine import _navigation_failure_reason
+        err=RuntimeError('Page.goto: net::ERR_CONNECTION_TIMED_OUT at https://vendor.example/?secret=value')
+        self.assertEqual(_navigation_failure_reason(err,[]),'browser navigation ERR_CONNECTION_TIMED_OUT')
+        self.assertIn('DNS resolved to a non-public address',_navigation_failure_reason(err,[('dns_non_public_address','https://vendor.example')]))
+        self.assertIn('left the saved supplier site',_navigation_failure_reason(err,[('different_site','https://other.example')]))
+        self.assertNotIn('secret',_navigation_failure_reason(err,[]))
+
+    async def test_manual_row_with_legacy_recorded_click_is_protected(self):
+        sid=self.ids[0]
+        db.update_supplier(sid,status='MANUAL_ACTION_REQUIRED',submission_timestamp='2026-01-01',submission_confirmation='Bbot Send click completed after required-field checks; delivery not verified.')
+        chosen,blocked=select_retry_work(db.suppliers('c'),db.send_attempts('c'),[sid])
+        self.assertFalse(chosen); self.assertIn('click was recorded',blocked[sid])
+
+    async def test_legacy_uncertain_history_is_preserved_on_claim(self):
+        from app.engine import _claim_selected_supplier
+        sid=self.ids[0]
+        db.update_supplier(sid,status='MANUAL_ACTION_REQUIRED',submission_timestamp='2026-01-01',submission_confirmation='Prior uncertain outcome')
+        self.assertTrue(_claim_selected_supplier('c',db.get_supplier(sid),'Opening saved supplier site'))
+        attempts=db.send_attempts('c')[sid]
+        self.assertEqual(len(attempts),1)
+        self.assertEqual((attempts[0]['actor'],attempts[0]['click_state'],attempts[0]['confirmation']),('legacy','uncertain','Prior uncertain outcome'))
+        self.assertEqual(db.get_supplier(sid)['submission_timestamp'],'2026-01-01')
+
+    async def test_dns_guard_failure_is_logged_separately_from_redirect(self):
+        from app.engine import _retry_saved_site
+        async def goto(page,url):
+            handler=self.context.route.await_args.args[1]
+            req=MagicMock(); req.is_navigation_request.return_value=True; req.url=url+'?private=secret'; req.frame.page.main_frame=req.frame
+            route=MagicMock(); route.request=req; route.abort=AsyncMock(); route.continue_=AsyncMock()
+            await handler(route)
+            route.abort.assert_awaited_once()
+            raise RuntimeError('Page.goto: net::ERR_BLOCKED_BY_CLIENT at '+req.url)
+        with patch('app.engine._safe_goto',side_effect=goto), patch('app.engine._public_dns_reason',new_callable=AsyncMock,return_value='dns_non_public_address'):
+            with self.assertRaisesRegex(RuntimeError,'DNS resolved to a non-public address') as error:
+                await _retry_saved_site(self.context,'c',db.get_supplier(self.ids[0]))
+        self.assertNotIn('private=secret',str(error.exception))
+        with db.connect() as conn:
+            logs=[row['message'] for row in conn.execute("SELECT message FROM events WHERE stage='RETRY'").fetchall()]
+        self.assertTrue(any('DNS resolved to a non-public address' in log for log in logs))
+        self.assertTrue(all('private=secret' not in log for log in logs))
+
+    async def test_manual_unobserved_retry_queue_preserves_scope_and_history(self):
+        sid=self.ids[0]
+        db.set_campaign_state('c','COMPLETED')
+        db.update_supplier(sid,status='MANUAL_ACTION_REQUIRED',stage='Review browser closed',submission_timestamp='2026-01-01')
+        with db.connect() as conn:
+            conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c',?,'bbot','uncertain','unconfirmed',?)",(sid,'2026-01-01'))
+        before=db.send_attempts('c')[sid]
+        with patch('app.main.run_campaign',new_callable=AsyncMock) as worker:
+            result=await retry_selected('c',RetrySelection(supplier_ids=[sid]))
+            await TASKS['c']
+        self.assertEqual(result['selected_suppliers'],[sid])
+        worker.assert_awaited_once_with('c',[sid])
+        self.assertEqual(json.loads(db.campaign('c')['retry_selection']),[sid])
+        self.assertEqual(db.send_attempts('c')[sid],before)
+        self.assertEqual(db.get_supplier(sid)['submission_timestamp'],'2026-01-01')
+
+    async def test_stale_manual_override_cannot_leak_into_a_new_campaign_run(self):
+        sid=self.ids[0]
+        db.update_supplier(sid,status='FAILED',submission_timestamp='2026-01-01')
+        with db.connect() as conn:
+            conn.execute("UPDATE suppliers SET retry_unobserved=1 WHERE id=?",(sid,))
+            conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c',?,'bbot','uncertain','unconfirmed',?)",(sid,'2026-01-01'))
+        chosen,_=select_retry_work(db.suppliers('c'),db.send_attempts('c'),[sid])
+        self.assertFalse(chosen)
+        with db.connect() as conn: conn.execute("UPDATE campaigns SET retry_selection=? WHERE id='c'",(json.dumps([sid]),))
+        chosen,_=select_retry_work(db.suppliers('c'),db.send_attempts('c'),[sid])
+        self.assertEqual([s['id'] for s in chosen],[sid])

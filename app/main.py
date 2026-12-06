@@ -244,9 +244,11 @@ async def retry_selected(cid: str, payload: RetrySelection):
     # No await between checks, durable scope and worker launch. The scope is
     # retained over crashes/stops, so Resume cannot accidentally process others.
     with db.connect() as conn:
+        # A new selection must not inherit an interrupted run's manual-action exception.
+        conn.execute("UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=? AND retry_unobserved=1 AND id IN (SELECT value FROM json_each(?))", (cid, json.dumps(ids)))
         conn.execute("UPDATE campaigns SET retry_selection=?,state='RUNNING',error='',stage='Selected retry queued',updated_at=? WHERE id=?", (json.dumps(ids), db.now(), cid))
     TASKS[cid] = asyncio.create_task(run_campaign(cid, ids), name=f"bbot-selected-{cid}")
-    db.log(cid, f"Selected retry queued for {len(selected)} supplier(s) only. Existing send attempts remain protected; automatic sending follows campaign authorization.", "RETRY", "WARNING")
+    db.log(cid, f"Selected retry queued for {len(selected)} supplier(s) only. Recorded Send clicks remain protected. Manual-action rows without a recorded click may retry even with uncertain history; duplicate inquiries are possible. Automatic sending follows campaign authorization.", "RETRY", "WARNING")
     return {"state":"RUNNING", "selected_suppliers": ids}
 
 

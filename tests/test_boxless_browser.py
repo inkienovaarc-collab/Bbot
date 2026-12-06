@@ -193,3 +193,30 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('/contact',message)
         self.assertEqual(db.stats('fixture')['send_attempts'],0)
         self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)
+
+    async def test_manual_retry_handles_named_id_and_contact_us_button_with_uncertain_history(self):
+        import json
+        from app.engine import run_campaign
+        self.html=HTML.replace('<form id="main-inquiry" action="/contact" style="height:0;overflow:visible">',
+                               '<form name="form2" action="/contact" style="height:0;overflow:visible"><input type="hidden" name="id" value="fixture">',1).replace('>Submit</button>','>Contact Us Now</button>',1)
+        db.update_supplier(self.sid,status='MANUAL_ACTION_REQUIRED',website_source='Made-in-China profile Website link',submission_timestamp='2026-01-01T00:00:00Z',submission_confirmation='Earlier uncertain outcome')
+        with db.connect() as conn:
+            conn.execute("UPDATE suppliers SET profile_url=? WHERE id=?",('https://vendor.en.made-in-china.com/',self.sid))
+            conn.execute("UPDATE campaigns SET retry_selection=? WHERE id='fixture'",(json.dumps([self.sid]),))
+            conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation) VALUES('fixture',?,'bbot','uncertain','unconfirmed',?,?)",(self.sid,'2026-01-01T00:00:00Z','Earlier uncertain outcome'))
+        wrapper=MagicMock(); wrapper.chromium.launch=AsyncMock(side_effect=self.launch); wrapper.stop=AsyncMock()
+        factory=MagicMock(); factory.__aenter__=AsyncMock(return_value=wrapper); factory.__aexit__=AsyncMock(return_value=False); factory.start=AsyncMock(return_value=wrapper)
+        with patch('app.engine.async_playwright',return_value=factory), patch('app.engine._guard_route',side_effect=self.route), \
+             patch('app.engine._guard_automatic_route',side_effect=self.route), patch('playwright.async_api.Page.screenshot',new_callable=AsyncMock):
+            await run_campaign('fixture',[self.sid])
+        result=db.get_supplier(self.sid)
+        self.assertEqual(result['status'],'SUBMITTED',result)
+        self.assertEqual(result['form_map']['__form__']['form_selector'],'form[name="form2"]')
+        self.assertEqual(result['form_map']['__form__']['submit_label'],'Contact Us Now')
+        self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'Exact test inquiry')
+        attempts=db.send_attempts('fixture')[self.sid]
+        self.assertEqual([a['click_state'] for a in attempts],['uncertain','observed'])
+        self.assertEqual(attempts[0]['confirmation'],'Earlier uncertain outcome')
+        self.assertEqual(result['submission_timestamp'],'2026-01-01T00:00:00Z')
+        self.assertEqual(result['retry_unobserved'],0)
+        self.assertTrue(all(method=='GET' and url==URL for method,url in self.requests),self.requests)

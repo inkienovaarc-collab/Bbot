@@ -86,7 +86,7 @@ class AutomaticSendTests(unittest.TestCase):
         async def resolve(url): return 'other.example' in url or 'vendor.example' in url
         for url, allowed in [('https://other.example/collect', True), ('https://vendor.example/send', True), ('http://127.0.0.1/private', False)]:
             route = MagicMock(); route.request.url = url; route.abort = AsyncMock(); route.continue_ = AsyncMock()
-            with patch('app.engine._public_dns', side_effect=resolve):
+            with patch('app.engine._public_dns_reason', side_effect=lambda url: '' if ('other.example' in url or 'vendor.example' in url) else 'dns_non_public_address'):
                 asyncio.run(_guard_automatic_route(route, 'https://vendor.example/contact'))
             if allowed: route.continue_.assert_awaited_once(); route.abort.assert_not_awaited()
             else: route.abort.assert_awaited_once(); route.continue_.assert_not_awaited()
@@ -853,6 +853,39 @@ class AutomaticSendTests(unittest.TestCase):
         self.assertTrue(auto['submission_authorized'])
         asyncio.run(authorize_auto_submit(legacy['id']))
         self.assertTrue(db.campaign(legacy['id'])['auto_submit_authorized'])
+
+    def test_manual_retry_still_blocks_observed_click_added_before_send_claim(self):
+        import json
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET retry_selection=? WHERE id='c1'",(json.dumps([self.sid]),))
+            c.execute("UPDATE suppliers SET retry_unobserved=1,submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','uncertain','unconfirmed',?)",(self.sid,db.now()))
+        async def record_click(**kwargs):
+            with db.connect() as c:
+                c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'manual','observed','needs_attention',?)",(self.sid,db.now()))
+            return 'Send'
+        self.button.inner_text=AsyncMock(side_effect=record_click)
+        self.run_auto()
+        self.button.click.assert_not_awaited()
+        self.assertEqual(len(db.send_attempts('c1')[self.sid]),2)
+
+    def test_manual_retry_withdrawn_authorization_never_sends(self):
+        import json
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET retry_selection=?,auto_submit_authorized=0 WHERE id='c1'",(json.dumps([self.sid]),))
+            c.execute("UPDATE suppliers SET retry_unobserved=1,submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','uncertain','unconfirmed',?)",(self.sid,db.now()))
+        self.assertEqual(self.run_auto()['status'],'INQUIRY_FORM_FOUND')
+        self.button.click.assert_not_awaited()
+
+    def test_manual_retry_override_cannot_escape_selected_scope(self):
+        import json
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET retry_selection=? WHERE id='c1'",(json.dumps([self.sid+100]),))
+            c.execute("UPDATE suppliers SET retry_unobserved=1,submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','uncertain','unconfirmed',?)",(self.sid,db.now()))
+        self.assertEqual(self.run_auto()['status'],'INQUIRY_FORM_FOUND')
+        self.button.click.assert_not_awaited()
 
 
 if __name__ == '__main__': unittest.main()
