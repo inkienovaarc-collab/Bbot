@@ -527,7 +527,19 @@ class InquiryFormDetector:
             validation_errors.append("no visible inquiry send/submit control was identified")
         elif not best.get("submit_supported"):
             validation_errors.append("the identified send control is not a supported form button")
-        meta = {"score":best["score"], "confidence":best["confidence"], "conventional":best["conventional"],
+        # A boxless form is usable only if the fresh scan can distinguish its
+        # role set from every other high-confidence inquiry form on the page.
+        equivalent_candidates = sum(1 for candidate in accepted
+                                    if candidate.get("score", 0) >= 80
+                                    and set(candidate.get("mapped_fields", {})) == set(mapped))
+        role_counts = {}
+        for field in best.get("fields", []):
+            role = field.get("role")
+            if role and role != "unclassified": role_counts[role] = role_counts.get(role, 0) + 1
+        duplicate_roles = sorted(role for role, count in role_counts.items() if count > 1)
+        meta = {"scope_equivalent_candidates": equivalent_candidates,
+                "scope_duplicate_roles": duplicate_roles,
+                "score":best["score"], "confidence":best["confidence"], "conventional":best["conventional"],
                 "form_selector":best["form_selector"], "form_index":best["form_index"],
                 "frame_url":best["frame_url"], "frame_name":best.get("frame_name",""), "frame_origin_same":best["frame_origin_same"],
                 "destination_url":urljoin(best["frame_url"], best.get("destination") or best["frame_url"]),

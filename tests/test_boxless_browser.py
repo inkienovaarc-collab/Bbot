@@ -1,0 +1,121 @@
+"""Optional real-Chromium fixture: all navigation is fulfilled locally, never sent to a supplier.
+
+Set BBOT_FIXTURE_CHROMIUM to an executable Chromium binary to run these tests.
+"""
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+from playwright.async_api import async_playwright
+from app import db
+from app.engine import automatic_submit_supplier
+from app.form_detector import InquiryFormDetector
+
+HTML = '''<!doctype html><html><body><h1>Contact us</h1>
+<form id="main-inquiry" action="/contact" style="height:0;overflow:visible">
+<input name="name" placeholder="Name" required><input name="phone" placeholder="Phone">
+<input name="country" placeholder="Country"><input name="email" type="email" placeholder="Email" required>
+<textarea name="message" placeholder="Message" required></textarea><button type="submit">Submit</button>
+</form>
+<form id="footer-inquiry" style="margin-top:300px" action="/contact">
+<input name="name" placeholder="Name" required><input name="email" type="email" placeholder="Email" required>
+<textarea name="message" placeholder="Message" required></textarea><button type="submit">Submit</button>
+</form>
+<script>document.addEventListener('submit', event => { event.preventDefault();
+  const values=new FormData(event.target);
+  const ok=event.target.id==='main-inquiry' && values.get('name')==='Buyer' && values.get('email')==='buyer@example.org' && values.get('message')==='Exact test inquiry';
+  const m=document.createElement('div');m.textContent=ok ? 'Thank you for your inquiry' : 'Incorrect form or values';document.body.appendChild(m);
+});</script></body></html>'''
+URL = 'https://vendor.example/contact'
+
+
+@unittest.skipUnless(os.environ.get('BBOT_FIXTURE_CHROMIUM'), 'BBOT_FIXTURE_CHROMIUM is not configured')
+class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.old_path = db.DB_PATH
+        db.DB_PATH = Path(self.tmp.name) / 'fixture.sqlite3'
+        db.init_db()
+        with db.connect() as conn:
+            conn.execute("""INSERT INTO campaigns(id,name,product,target_count,company,contact_name,reply_email,email_verified,
+                inquiry_message,state,submission_authorized,auto_submit_authorized,created_at,updated_at)
+                VALUES('fixture','Fixture','tyres',1,'Buyer','Buyer','buyer@example.org',1,'Exact test inquiry','RUNNING',1,1,?,?)""", (db.now(),db.now()))
+            conn.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,website_url,inquiry_form_url,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                         ('fixture','Fixture supplier','https://vendor.example/profile','INQUIRY_FORM_FOUND','https://vendor.example',URL,db.now(),db.now()))
+            self.sid=conn.execute('SELECT id FROM suppliers').fetchone()[0]
+        self.pw = await async_playwright().start()
+        self.chromium_path = os.environ['BBOT_FIXTURE_CHROMIUM']
+        self.original_launch = self.pw.chromium.launch
+        self.requests = []
+        self.html = HTML
+
+    async def asyncTearDown(self):
+        await self.pw.stop()
+        db.DB_PATH = self.old_path
+        self.tmp.cleanup()
+
+    async def launch(self, **kwargs):
+        return await self.original_launch(executable_path=self.chromium_path,args=['--no-sandbox'],**kwargs)
+
+    async def route(self, route, *unused):
+        self.requests.append((route.request.method, route.request.url))
+        if route.request.method == 'GET' and route.request.url == URL:
+            await route.fulfill(status=200,content_type='text/html',body=self.html)
+        else:
+            await route.abort()
+
+    async def detect_initial(self):
+        browser=await self.launch(headless=True)
+        try:
+            context=await browser.new_context()
+            await context.route('**/*',self.route)
+            page=await context.new_page(); await page.goto(URL)
+            self.assertFalse(await page.locator('#main-inquiry').is_visible())
+            self.assertTrue(await page.locator('#main-inquiry input[name=email]').is_visible())
+            result=await InquiryFormDetector().detect(page,db.campaign('fixture'))
+            self.assertEqual(result['status'],'INQUIRY_FORM_FOUND',result['summary'])
+            self.assertEqual(set(result['fields']) - {'__form__','__diagnostics__'}, {'name','email','phone','country','message'})
+            self.assertEqual(result['fields']['__form__']['scope_equivalent_candidates'],1)
+            db.update_supplier(self.sid,form_map=result['fields'])
+        finally:
+            await browser.close()
+
+    async def run_automatic(self):
+        wrapper=MagicMock(); wrapper.chromium.launch=AsyncMock(side_effect=self.launch); wrapper.stop=AsyncMock()
+        factory=MagicMock(); factory.start=AsyncMock(return_value=wrapper)
+        async def goto(page,url): await page.goto(url)
+        with patch('app.engine.async_playwright',return_value=factory), \
+             patch('app.engine._safe_goto',side_effect=goto), \
+             patch('app.engine._guard_automatic_route',side_effect=self.route), \
+             patch('playwright.async_api.Page.screenshot',new_callable=AsyncMock):
+            return await automatic_submit_supplier(self.sid)
+
+    async def test_boxless_main_form_is_used_not_footer(self):
+        await self.detect_initial()
+        result=await self.run_automatic()
+        self.assertEqual(result['status'],'SUBMITTED',result.get('error'))
+        self.assertTrue(result['form_map']['__form__']['boxless_scope_verified'])
+        self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'Exact test inquiry')
+        self.assertEqual(db.stats('fixture')['send_attempts'],1)
+        self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)
+
+    async def test_duplicate_equal_inquiry_forms_are_not_filled_or_sent(self):
+        await self.detect_initial()
+        self.html=HTML.replace('<form id="footer-inquiry"', '<form id="second-inquiry" action="/contact" style="margin-top:300px">\n<input name="name" placeholder="Name" required><input name="phone" placeholder="Phone"><input name="country" placeholder="Country"><input name="email" type="email" placeholder="Email" required><textarea name="message" placeholder="Message" required></textarea><button type="submit">Submit</button></form>\n<form id="footer-inquiry"')
+        result=await self.run_automatic()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('ambiguous',result.get('error',''))
+        self.assertEqual(db.stats('fixture')['send_attempts'],0)
+        self.assertFalse(result.get('submission_timestamp'))
+        self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)
+
+    async def test_hidden_required_field_stops_before_filling_or_sending(self):
+        await self.detect_initial()
+        self.html=HTML.replace('name="email" type="email" placeholder="Email" required>', 'name="email" type="email" placeholder="Email" required style="display:none">',1)
+        result=await self.run_automatic()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertEqual(db.stats('fixture')['send_attempts'],0)
+        self.assertFalse(result.get('submission_timestamp'))
+        self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)

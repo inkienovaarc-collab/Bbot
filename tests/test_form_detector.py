@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import unittest
 
 from app.form_detector import InquiryFormDetector, classify_field, score_candidate
@@ -139,6 +140,25 @@ class FormDetectorTests(unittest.TestCase):
         result = asyncio.run(InquiryFormDetector(timeout_seconds=1, retry_interval=0.25).detect(page, campaign()))
         self.assertEqual(result["status"], "FORM_FOUND_FIELD_MAPPING_INCOMPLETE")
         self.assertIn("message", result["fields"]["__form__"]["missing_fields"])
+
+    def test_boxless_ambiguity_counts_matching_high_confidence_candidates(self):
+        url='https://vendor.example/contact'
+        one=contact_candidate(url); two=copy.deepcopy(one)
+        two.update(form_selector='form#footer',form_index=1)
+        snapshot=snapshot_with(one); snapshot['candidates'].append(two)
+        result=asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url,_FakeFrame(url,[snapshot])),campaign()))
+        self.assertEqual(result['fields']['__form__']['scope_equivalent_candidates'],2)
+        two['fields']=[f for f in two['fields'] if f.get('name') != 'phone']
+        snapshot=snapshot_with(one); snapshot['candidates'].append(two)
+        result=asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url,_FakeFrame(url,[snapshot])),campaign()))
+        self.assertEqual(result['fields']['__form__']['scope_equivalent_candidates'],1)
+
+    def test_detector_reports_duplicate_roles_in_same_form(self):
+        url='https://vendor.example/contact'; candidate=contact_candidate(url)
+        extra=copy.deepcopy(candidate['fields'][1]); extra['id']='second-email'; extra['name']='other-email'
+        candidate['fields'].append(extra)
+        result=asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url,_FakeFrame(url,[snapshot_with(candidate)])),campaign()))
+        self.assertEqual(result['fields']['__form__']['scope_duplicate_roles'],['email'])
 
     def test_required_unclassified_select_blocks_readiness(self):
         url = "https://vendor.example/contact"

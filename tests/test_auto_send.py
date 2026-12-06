@@ -640,6 +640,165 @@ class AutomaticSendTests(unittest.TestCase):
         self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
         self.run_auto(); self.button.click.assert_awaited_once()
 
+    def boxless_fixture(self):
+        fields=db.get_supplier(self.sid)['form_map']
+        fields['email']['label']='Email'; fields['message']['label']='Message'
+        fields['__form__'].update(score=95,frame_url=self.frame.url,frame_name='',scope_equivalent_candidates=1,scope_duplicate_roles=[])
+        db.update_supplier(self.sid,form_map=fields)
+        self.form.is_visible=AsyncMock(return_value=False)
+        self.email.evaluate=AsyncMock(return_value={'labels':['Email'],'name':'email','tag':'input','type':'email'})
+        self.message.evaluate=AsyncMock(return_value={'labels':['Message'],'name':'message','tag':'textarea','type':''})
+        detector=MagicMock()
+        detector.detect=AsyncMock(return_value={'status':'INQUIRY_FORM_FOUND','fields':copy.deepcopy(fields)})
+        return fields, detector
+
+    def test_boxless_form_with_visible_scoped_controls_is_prepared_and_sent_once(self):
+        fields,detector=self.boxless_fixture()
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'SUBMITTED',result.get('error'))
+        self.assertTrue(result['form_map']['__form__']['boxless_scope_verified'])
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.assertEqual(detector.detect.await_count,2)
+        self.button.click.assert_awaited_once()
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_boxless_form_with_duplicate_matching_candidates_stops_before_filling(self):
+        fields,detector=self.boxless_fixture()
+        detector.detect.return_value['fields']['__form__']['scope_equivalent_candidates']=2
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('ambiguous',result['error'])
+        self.email.fill.assert_not_awaited(); self.message.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_changed_scope_locator_never_fills_another_form(self):
+        fields,detector=self.boxless_fixture()
+        detector.detect.return_value['fields']['__form__']['form_index']=1
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('ambiguous or changed',result['error'])
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_duplicate_roles_are_not_filled(self):
+        fields,detector=self.boxless_fixture()
+        detector.detect.return_value['fields']['__form__']['scope_duplicate_roles']=['email']
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_form_with_hidden_or_changed_control_never_fills(self):
+        fields,detector=self.boxless_fixture()
+        self.email.is_visible=AsyncMock(return_value=False)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('not visible and enabled',result['error'])
+        self.message.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_form_with_changed_field_identity_never_fills(self):
+        fields,detector=self.boxless_fixture()
+        self.email.evaluate=AsyncMock(return_value={'labels':['Other email'],'name':'other','tag':'input','type':'email'})
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('label changed',result['error'])
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_form_scope_must_exist_and_be_unambiguous(self):
+        fields,detector=self.boxless_fixture()
+        self.form.count=AsyncMock(return_value=0)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('scope is missing',result['error'])
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_form_pre_submit_rescan_detects_added_similar_form(self):
+        fields,detector=self.boxless_fixture()
+        first=copy.deepcopy(detector.detect.return_value); second=copy.deepcopy(first)
+        second['fields']['__form__']['scope_equivalent_candidates']=2
+        detector.detect=AsyncMock(side_effect=[first,second])
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('changed or became ambiguous',result['error'])
+        self.button.click.assert_not_awaited()
+        self.assertFalse(result.get('submission_timestamp'))
+
+    def test_boxless_form_pre_submit_rescan_detects_locator_change(self):
+        fields,detector=self.boxless_fixture()
+        first=copy.deepcopy(detector.detect.return_value); second=copy.deepcopy(first)
+        second['fields']['email']['index']=1
+        detector.detect=AsyncMock(side_effect=[first,second])
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
+
+    def test_boxless_form_changing_destination_stops_before_filling(self):
+        fields,detector=self.boxless_fixture()
+        detector.detect.return_value['fields']['__form__']['destination_url']='https://other.example/send'
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_form_duplicate_id_selector_is_rejected(self):
+        fields,detector=self.boxless_fixture()
+        fields['__form__']['form_selector']='#inquiry'
+        db.update_supplier(self.sid,form_map=fields)
+        detector.detect.return_value['fields']['__form__']['form_selector']='#inquiry'
+        wrapper=self.frame.locator.return_value; wrapper.first=self.form; wrapper.count=AsyncMock(return_value=2)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('selector is not unique',result['error'])
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_duplicate_frame_is_rejected_before_filling(self):
+        fields,detector=self.boxless_fixture()
+        another=MagicMock(); another.url=self.frame.url; another.name=''
+        self.page.frames.append(another)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('frame is not unique',result['error'])
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_hidden_submit_button_is_not_used(self):
+        fields,detector=self.boxless_fixture()
+        self.button.is_visible=AsyncMock(return_value=False)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('Submit control',result['error'])
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_submit_can_enable_after_the_fields_are_filled(self):
+        fields,detector=self.boxless_fixture()
+        async def enabled(): return bool(self.values.get('message'))
+        self.button.is_enabled=AsyncMock(side_effect=enabled)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'SUBMITTED',result.get('error'))
+        self.button.click.assert_awaited_once()
+
+    def test_boxless_button_can_enable_after_filling_but_must_enable_before_send(self):
+        fields,detector=self.boxless_fixture()
+        self.button.is_enabled=AsyncMock(return_value=False)
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertFalse(result.get('submission_timestamp'))
+        self.button.click.assert_not_awaited()
+
+    def test_boxless_unauthorized_campaign_never_sends(self):
+        fields,detector=self.boxless_fixture()
+        with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0 WHERE id='c1'")
+        with patch('app.engine.InquiryFormDetector',return_value=detector): result=self.run_auto()
+        self.assertEqual(result['status'],'INQUIRY_FORM_FOUND')
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_boxless_form_verification_is_never_filled_or_sent(self):
+        fields,detector=self.boxless_fixture()
+        fields['__form__'].update(verification_required=True, verification_fields=[{'selector':'#verify','index':0}], required_unmapped_fields=['Verify Code'])
+        db.update_supplier(self.sid,status='HUMAN_VERIFICATION_REQUIRED',form_map=fields)
+        detector.detect.return_value={'status':'HUMAN_VERIFICATION_REQUIRED','fields':copy.deepcopy(fields)}
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED',result.get('error'))
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.button.click.assert_not_awaited()
+        self.assertNotIn('#verify',[call.args[0] for call in self.form.locator.call_args_list])
+
     def test_missing_saved_selector_can_be_redetected_with_same_labeled_fields(self):
         supplier=db.get_supplier(self.sid); fields=supplier['form_map']
         old_meta=fields['__form__']; old_meta['form_selector']='#old'

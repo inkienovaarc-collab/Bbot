@@ -70,3 +70,7 @@ Offline UI fixtures verify that the review table has seven columns, hides the Ma
 ## Send-attempt accounting
 
 Mocked tests cover atomic Bbot claims, successful clicks, ambiguous click failures, multiple observed manual clicks, attempt/confirmation separation, observer unavailability, stale success messages, confirmation races, no double-counting of Bbot clicks, old records, and restart preservation. A real browser is still needed to verify trusted-event handling and timing against a controlled form; observation is best effort and must not be used as proof of delivery or as a complete audit of all manual submissions.
+
+## Boxless inquiry form containers
+
+Offline mocked tests and an optional intercepted Chromium fixture cover a zero-height conventional form whose fields are visible, multiple different forms, duplicate matching forms or field roles, hidden controls, changed selectors and destinations, verification, authorization, and a fresh pre-send recheck. Run the fixture with `BBOT_FIXTURE_CHROMIUM=/path/to/chromium python -m unittest discover -s tests -p 'test_boxless_browser.py' -v`; all browser requests are intercepted and no supplier is contacted. The optional browser tests are skipped if the variable is unset. The fixture is not a live supplier-site test.

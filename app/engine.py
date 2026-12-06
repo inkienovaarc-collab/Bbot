@@ -1519,6 +1519,73 @@ async def _preparation_can_continue(campaign_id: str) -> bool:
     current = db.campaign(campaign_id)
     return bool(current and current.get("state") == "RUNNING")
 
+def _same_form_fingerprint(old: dict, fresh: dict, *, same_locator: bool = False) -> bool:
+    """Fail closed when a fresh scan cannot identify the previously selected form."""
+    a, b = old.get("__form__", {}), fresh.get("__form__", {})
+    old_roles = {r for r in old if not r.startswith("__")}
+    new_roles = {r for r in fresh if not r.startswith("__")}
+    if old_roles != new_roles or "message" not in new_roles: return False
+    if any((old[r].get("label") or "").strip().casefold() != (fresh[r].get("label") or "").strip().casefold() for r in old_roles): return False
+    if (b.get("scope_equivalent_candidates") != 1 or b.get("scope_duplicate_roles") != [] or b.get("score", 0) < 80 or not b.get("conventional")
+            or not b.get("form_selector") or not b.get("submit_supported")): return False
+    for key in ("frame_url", "frame_name", "destination_url", "destination_from_button"):
+        if (a.get(key) or "") != (b.get(key) or ""): return False
+    if (a.get("submit_label") or "").strip().casefold() != (b.get("submit_label") or "").strip().casefold(): return False
+    if same_locator:
+        for key in ("form_selector", "form_index", "submit_button_selector", "submit_button_index"):
+            if a.get(key) != b.get(key): return False
+        for role in old_roles:
+            for key in ("selector", "index", "tag", "type", "required"):
+                if old[role].get(key) != fresh[role].get(key): return False
+    return True
+
+
+async def _boxless_form_controls(form, fields: dict, *, require_enabled_button: bool = False):
+    """Verify scoped controls before allowing a uniquely re-scanned boxless form."""
+    if not await form.count(): raise RuntimeError("The inquiry form scope disappeared")
+    for role, info in fields.items():
+        if role.startswith("__"): continue
+        selector = info.get("selector") or ""
+        index = int(info.get("index", -1))
+        if not selector or index < 0: raise RuntimeError(f"The {role} control has no stable scoped identity")
+        control = form.locator(selector).nth(index)
+        if not await control.count() or not await control.is_visible() or not await control.is_enabled():
+            raise RuntimeError(f"The scoped {role} control is not visible and enabled")
+        identity = await control.evaluate(r"""e => {
+            const labels = [...(e.labels || [])].map(l => (l.innerText || l.textContent || '').trim());
+            for (const id of ((e.getAttribute('aria-labelledby') || '') + ' ' + (e.getAttribute('aria-describedby') || '')).split(/\s+/).filter(Boolean)) {
+                const l = e.getRootNode().getElementById?.(id) || document.getElementById(id);
+                if (l) labels.push((l.innerText || l.textContent || '').trim());
+            }
+            return {labels:[...new Set(labels.filter(Boolean))], placeholder:e.getAttribute('placeholder') || '',
+                    aria_label:e.getAttribute('aria-label') || '', name:e.getAttribute('name') || '', id:e.id || '',
+                    title:e.getAttribute('title') || '', tag:e.tagName.toLowerCase(), type:(e.getAttribute('type') || '').toLowerCase()};
+        }""")
+        if not isinstance(identity, dict) or _is_verification_field(identity):
+            raise RuntimeError(f"The scoped {role} control identity is unsafe")
+        label = " ".join(identity.get("labels") or []) or identity.get("placeholder") or identity.get("aria_label") or identity.get("name") or identity.get("id") or role
+        if re.sub(r"\s+", " ", label).strip().casefold() != re.sub(r"\s+", " ", info.get("label") or role).strip().casefold():
+            raise RuntimeError(f"The scoped {role} control label changed")
+        if identity.get("tag") != info.get("tag"):
+            raise RuntimeError(f"The scoped {role} control type changed")
+        if identity.get("tag") == "input" and (identity.get("type") or "text") != (info.get("type") or "text"):
+            raise RuntimeError(f"The scoped {role} input type changed")
+    meta = fields.get("__form__", {})
+    selector, index = meta.get("submit_button_selector") or "", int(meta.get("submit_button_index", -1))
+    if not selector or index < 0: raise RuntimeError("The scoped Submit control is unidentified")
+    button = form.locator(selector).nth(index)
+    if not await button.count() or not await button.is_visible() or (require_enabled_button and not await button.is_enabled()):
+        raise RuntimeError("The scoped Submit control is not visible or enabled")
+    tag = await button.evaluate("e=>e.tagName.toLowerCase()")
+    typ = (await button.get_attribute("type") or "").lower()
+    if not ((tag == "button" and typ in ("", "submit", "button")) or (tag == "input" and typ in ("submit", "button"))):
+        raise RuntimeError("The scoped Submit control is unsupported")
+    label = await button.inner_text(timeout=200) if tag == "button" else await button.get_attribute("value") or ""
+    label = (label or await button.get_attribute("aria-label") or "").strip().casefold()
+    if not label or label != (meta.get("submit_label") or "").strip().casefold():
+        raise RuntimeError("The scoped Submit control label changed")
+
+
 async def prepare_one(supplier_id: int, *, automatic: bool = False, background: bool = False):
     """Prepare campaign values for review or an authorized automatic send."""
     async with _prepared_lock(supplier_id):
@@ -1623,30 +1690,58 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         if not selector: raise RuntimeError("Saved record has no scoped supplier inquiry form")
         form_index = int(meta.get("form_index", 0))
         form = frame.locator(selector).nth(form_index) if selector == "form" else frame.locator(selector).first
+        boxless_verified = False
         if await form.count() and not await form.is_visible():
-            try: await form.wait_for(state="visible", timeout=6000)
-            except Exception: pass
+            # Preserve the bounded wait for genuinely delayed controls. A form
+            # with visible controls and no container box does not need that wait.
+            try:
+                message = fields.get("message", {})
+                button_selector = meta.get("submit_button_selector") or ""
+                button_index = int(meta.get("submit_button_index", -1))
+                if not message.get("selector") or button_index < 0 or not button_selector:
+                    raise ValueError("No scoped controls to probe")
+                message_control = form.locator(message["selector"]).nth(int(message.get("index", 0)))
+                button_control = form.locator(button_selector).nth(button_index)
+                controls_visible = (await message_control.count() and await message_control.is_visible()
+                                    and await button_control.count() and await button_control.is_visible())
+                if not controls_visible: await form.wait_for(state="visible", timeout=6000)
+            except Exception:
+                pass
         if not await form.count() or not await form.is_visible():
-            # A form can be re-rendered with a different selector after navigation.
-            # Rescan without clicking and accept only the same labeled role set.
-            latest = await InquiryFormDetector().detect(page, c)
+            # The form element can have no layout box while its controls are
+            # visible. Always rescan before accepting a different locator.
+            latest = latest if challenge_seen else await InquiryFormDetector().detect(page, c)
             fresh = latest.get("fields", {})
-            fresh_meta = fresh.get("__form__", {})
             old_roles = {r for r in fields if not r.startswith("__")}
             fresh_roles = {r for r in fresh if not r.startswith("__")}
             same_labels = all((fields[r].get("label") or '').strip().casefold() == (fresh[r].get("label") or '').strip().casefold() for r in old_roles & fresh_roles)
-            if latest.get("status") != "INQUIRY_FORM_FOUND" or old_roles != fresh_roles or not same_labels:
+            acceptable_status = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen else "INQUIRY_FORM_FOUND"
+            if latest.get("status") != acceptable_status or old_roles != fresh_roles or not same_labels:
                 raise RuntimeError("The saved inquiry form could not be safely re-identified after reload")
+            previous_fields = fields
             fields = _refresh_saved_form_values(fresh, c)
             meta = fields["__form__"]
-            frame = next((f for f in page.frames if f.url == meta.get("frame_url")), None)
+            frame = next((f for f in page.frames if f.url == meta.get("frame_url") and (not meta.get("frame_name") or f.name == meta.get("frame_name"))), None)
             if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
                 raise RuntimeError("The re-identified inquiry frame is not on the supplier site")
             selector = meta.get("form_selector") or ""
             if not selector: raise RuntimeError("The re-identified inquiry has no stable scope")
             form = frame.locator(selector).nth(int(meta.get("form_index", 0)))
-            if not await form.count() or not await form.is_visible():
-                raise RuntimeError("The re-identified inquiry form is not visible")
+            if not await form.count():
+                raise RuntimeError("The re-identified inquiry form scope is missing")
+            if not await form.is_visible():
+                # Only a conventional form with one unambiguous high-confidence
+                # match is eligible; controls still have to be scoped and usable.
+                if not _same_form_fingerprint(previous_fields, fields, same_locator=True):
+                    raise RuntimeError("The boxless inquiry form is ambiguous or changed; manual review required")
+                if len([f for f in page.frames if f.url == meta.get("frame_url") and (f.name or "") == (meta.get("frame_name") or "")]) != 1:
+                    raise RuntimeError("The boxless inquiry form frame is not unique")
+                if selector != "form" and await frame.locator(selector).count() != 1:
+                    raise RuntimeError("The boxless inquiry form selector is not unique")
+                await _boxless_form_controls(form, fields)
+                boxless_verified = True
+                meta["boxless_scope_verified"] = True
+                db.log(c["id"], "Form container has no visible box; a fresh unambiguous form and its visible scoped controls were verified.", "PREPARE", supplier_id=supplier_id)
         if _host(page.url) != _host(s["website_url"]): raise RuntimeError("Supplier page redirected to a different host; preparation stopped")
         if (automatic or background) and not await _preparation_can_continue(c["id"]):
             raise RuntimeError("Campaign stopped before preparation; no Send click was made")
@@ -1786,7 +1881,8 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             return db.get_supplier(supplier_id)
         _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
                                            "form":form,"meta":meta,"fields":fields,"prepared_values":prepared_values,
-                                           "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"baseline_text":(await page.locator("body").inner_text(timeout=3000)).lower()}
+                                           "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"boxless_verified":boxless_verified,
+                                           "baseline_text":(await page.locator("body").inner_text(timeout=3000)).lower()}
         prepared_status = "PREPARED_FOR_REVIEW"
         prior_status = meta.pop("review_restore_status", None)
         meta["detected_status"] = (prior_status or "FORM_FOUND_NEEDS_REVIEW") if s["status"] == "MANUAL_ACTION_REQUIRED" else s["status"]
@@ -1898,7 +1994,22 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
         clicked = False
         try:
             if await _challenge(page): raise RuntimeError("Human verification challenge appeared; no send was attempted")
-            if not await form.count() or not await form.is_visible(): raise RuntimeError("Prepared inquiry form is no longer visible")
+            if not await form.count(): raise RuntimeError("Prepared inquiry form scope is no longer present")
+            if session.get("boxless_verified"):
+                # A locator can retarget after a DOM change; rescan and compare
+                # the form and every scoped locator again immediately before send.
+                latest = await InquiryFormDetector().detect(page, c)
+                fresh = latest.get("fields") or {}
+                if latest.get("status") != "INQUIRY_FORM_FOUND" or not _same_form_fingerprint(fields, fresh, same_locator=True):
+                    raise RuntimeError("The boxless inquiry form changed or became ambiguous; sending stopped")
+                selector = meta.get("form_selector") or ""
+                if len([f for f in page.frames if f.url == meta.get("frame_url") and (f.name or "") == (meta.get("frame_name") or "")]) != 1:
+                    raise RuntimeError("The boxless inquiry form frame is not unique")
+                if selector != "form" and await frame.locator(selector).count() != 1:
+                    raise RuntimeError("The boxless inquiry form selector is not unique")
+                await _boxless_form_controls(form, fields, require_enabled_button=True)
+            elif not await form.is_visible():
+                raise RuntimeError("Prepared inquiry form is no longer visible")
             if _host(page.url) != session["supplier_host"] or not _same_supplier_site(frame.url, session["supplier_host"]):
                 raise RuntimeError("The live supplier page or form frame changed host; sending stopped")
             live_action = await form.get_attribute("action") or frame.url
