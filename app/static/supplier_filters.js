@@ -11,7 +11,12 @@
   if(['FORM_NOT_FOUND','FORM_INACCESSIBLE','WEBSITE_NOT_FOUND'].includes(s.status))return 'not_found';
   return attention.has(s.status)?'other':'none';
  }
- function formFound(s){const fields=s.form_map||{},m=fields.__form__||{},roles=m.roles||[];return (roles.includes('message')&&!m.unrelated_context)||!!fields.message||(['INQUIRY_FORM_FOUND','FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED','PREPARED_FOR_REVIEW'].includes(s.status)&&!!s.inquiry_form_url&&!fields.__form__);}
+ function formFound(s){
+  const status=String(s.status||''),fields=s.form_map||{},meta=fields.__form__||{},roles=meta.roles||[];
+  // Manual-action records intentionally appear even without a confirmed form.
+  if(status.startsWith('FORM_FOUND_')||['FORM_FOUND','INQUIRY_FORM_FOUND','PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED'].includes(status))return true;
+  return Number.isFinite(meta.score)||(roles.includes('message')&&!meta.unrelated_context)||!!fields.message;
+ }
  function matches(s,f){
   const country=(s.country||(s.contact_details||{}).country||'').trim().toLowerCase();
   const email=!!(s.contact_email||(s.contact_details||{}).email||(s.supplier_emails||[]).length);
@@ -32,7 +37,9 @@
   if(f.to&&(!day||day>f.to))return false;
   return true;
  }
- const filters={action,issue,matches,formFound};
+ function matchingSuppliers(suppliers,filters){return suppliers.filter(s=>matches(s,filters))}
+ function countLabel(matched,total){return `${matched} of ${total} supplier${total===1?'':'s'} match${matched===1?'es':''} · View-only filters`}
+ const filters={action,issue,matches,formFound,matchingSuppliers,countLabel};
  if(typeof module!=='undefined'&&module.exports)module.exports=filters;
  else root.supplierFilters=filters;
 })(typeof globalThis==='undefined'?this:globalThis);

@@ -208,6 +208,16 @@ class CoreTests(unittest.TestCase):
         asyncio.run(attempt_while_locked())
         self.assertEqual(db.campaign("c1")["inquiry_message"], "Please quote the item.")
 
+    def test_supplier_filter_count_is_visible_live_and_updates_on_change_and_reset(self):
+        script = (Path(__file__).resolve().parents[1] / 'app/static/app.js').read_text()
+        self.assertIn('id="supplierCount" aria-live="polite"', script)
+        self.assertIn('>Form found</option>', script)
+        self.assertIn("filters.addEventListener('input',updateFilteredRows)", script)
+        self.assertIn("filters.addEventListener('change',updateFilteredRows)", script)
+        self.assertIn("filters.addEventListener('reset',()=>setTimeout(updateFilteredRows,0))", script)
+        self.assertIn('supplierFilters.matchingSuppliers(all,f)', script)
+        self.assertIn('supplierFilters.countLabel(suppliers.length,all.length)', script)
+
     def test_edit_campaign_ui_exposes_target_and_message(self):
         root = Path(__file__).resolve().parents[1] / "app" / "static"
         html = (root / "index.html").read_text()
