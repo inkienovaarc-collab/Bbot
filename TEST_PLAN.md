@@ -86,3 +86,7 @@ Selected retries with a verified saved supplier site first revisit the saved sup
 Offline unit tests cover selector and URL redaction, preflight failures, unsupported probes and diagnostic failure isolation. An intercepted Chromium fixture reproduces a successful field detection followed by an unmatched fresh form scope and verifies saved/fresh selectors, decision-time counts, frame and geometry information, no buyer values, and no send attempt. Diagnostics do not alter preparation or send eligibility; other existing log events are not covered by these redactions.
 
 An intercepted form with an input named `id` verifies real form attributes rather than shadowed DOM properties are used for the selector, and exercises a supported “Contact Us Now” button. Selected-retry tests cover uncertain history, preserved records, observed-click races, authorization, mixed filtering and the visible-eligibility count. Saved-site navigation diagnostics distinguish cross-site blocks, unsafe/non-public DNS, DNS failures and browser network error codes without relaxing the guards.
+
+## Campaign view navigation
+
+The intercepted browser fixture verifies refreshing a campaign, opening its URL directly, Back/Forward and in-app navigation, missing or deleted campaigns, recovery after a temporary API error, and changing views while an earlier request is pending. Only local mocked API requests are used; refresh/navigation does not start a campaign, retry a supplier or submit an inquiry.

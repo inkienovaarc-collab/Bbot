@@ -1,4 +1,4 @@
-const $=s=>document.querySelector(s);let activeId=null,pollTimer=null,detailRefreshInFlight=false,currentCampaignData=null,lastEventId=0,renderedDetailId=null,actionsSignature='',selectedSuppliers=new Set();
+const $=s=>document.querySelector(s);let activeId=null,pollTimer=null,detailRefreshInFlight=new Set(),currentCampaignData=null,lastEventId=0,renderedDetailId=null,actionsSignature='',selectedSuppliers=new Set();
 const INQUIRY_MESSAGE_STORAGE_KEY='bbot.lastInquiryMessage';
 function loadRememberedInquiryMessage(){try{return localStorage.getItem(INQUIRY_MESSAGE_STORAGE_KEY)||''}catch{return ''}}
 function rememberInquiryMessage(message){try{if(message)localStorage.setItem(INQUIRY_MESSAGE_STORAGE_KEY,message);else localStorage.removeItem(INQUIRY_MESSAGE_STORAGE_KEY)}catch{}}
@@ -19,7 +19,7 @@ function validationMessage(detail){
   return `${label}: ${issue?.msg||'check this value.'}`;
  }).join(' ');
 }
-async function api(url,opts={}){const r=await fetch(url,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});if(!r.ok){let d;try{d=await r.json()}catch{}const error=new Error(validationMessage(d?.detail)||`Request failed (${r.status})`);if(Array.isArray(d?.detail))error.field=d.detail[0]?.loc?.filter(part=>part!=='body').at(-1);throw error}if(r.headers.get('content-type')?.includes('application/json'))return r.json();return r}
+async function api(url,opts={}){const r=await fetch(url,{headers:{'Content-Type':'application/json',...(opts.headers||{})},...opts});if(!r.ok){let d;try{d=await r.json()}catch{}const error=new Error(validationMessage(d?.detail)||`Request failed (${r.status})`);error.status=r.status;if(Array.isArray(d?.detail))error.field=d.detail[0]?.loc?.filter(part=>part!=='body').at(-1);throw error}if(r.headers.get('content-type')?.includes('application/json'))return r.json();return r}
 function showCampaignStep(step){const first=step===1;$('#sourcingStep').classList.toggle('hidden',!first);$('#inquiryStep').classList.toggle('hidden',first);$('#previousStep').classList.toggle('hidden',first);$('#nextStep').classList.toggle('hidden',!first);$('#saveCampaign').classList.toggle('hidden',first);$('#campaignStepLabel').textContent=first?'Step 1 of 2 · Sourcing company details':'Step 2 of 2 · Inquiry details';if(first)$('#sourcingStep input[name="company"]').focus()}
 function openModal(){ $('#formError').classList.add('hidden');$('#formError').textContent='';$('#campaignForm').reset();$('#campaignForm').elements.namedItem('reply_email').required=false;$('#sourcingStep input[name="company"]').value='Proxima Group';$('#campaignForm').elements.namedItem('inquiry_message').value=loadRememberedInquiryMessage();showCampaignStep(1);$('#modal').classList.remove('hidden') }function closeModal(){ $('#modal').classList.add('hidden') }
 $('#newCampaign').onclick=openModal;$('#emptyNew').onclick=openModal;$('#closeModal').onclick=closeModal;$('#cancelModal').onclick=closeModal;
@@ -29,12 +29,35 @@ $('#campaignForm').elements.namedItem('email_verified').addEventListener('change
 $('#campaignForm').addEventListener('input',e=>{if(e.target.name){e.target.removeAttribute('aria-invalid');$('#formError').classList.add('hidden')}if(e.target.name==='inquiry_message')rememberInquiryMessage(e.target.value)});
 $('#campaignForm').addEventListener('submit',async e=>{e.preventDefault();const f=new FormData(e.target),d=Object.fromEntries(f.entries());d.target_count=Number(d.target_count);d.discovery_limit=d.discovery_limit===''?null:Number(d.discovery_limit);for(const key of ['auto_submit_authorized','show_browser','email_verified'])d[key]=f.has(key);const errorBox=$('#formError');errorBox.classList.add('hidden');errorBox.textContent='';$('#saveCampaign').disabled=true;try{const c=await api('/api/campaigns',{method:'POST',body:JSON.stringify(d)});closeModal();e.target.reset();await loadCampaigns();await showCampaign(c.id)}catch(err){errorBox.textContent=err.message;errorBox.classList.remove('hidden');if(err.field){const field=e.target.elements.namedItem(err.field);if(field&&$('#sourcingStep').contains(field))showCampaignStep(1);else showCampaignStep(2);field?.setAttribute('aria-invalid','true');field?.focus()}else errorBox.scrollIntoView({block:'nearest'})}finally{$('#saveCampaign').disabled=false}});
 async function loadCampaigns(){const list=await api('/api/campaigns');$('#campaignCount').textContent=`${list.length} campaign${list.length===1?'':'s'}`;if(!list.length){$('#campaigns').innerHTML='<div class="empty"><div class="empty-icon">⌕</div><b>No campaigns yet</b><p>Create a campaign to begin supplier discovery.</p><button class="secondary" id="emptyNew">Create campaign</button></div>';$('#emptyNew').onclick=openModal;return}$('#campaigns').innerHTML=list.map(c=>`<article class="campaign-card" data-id="${c.id}"><div class="card-top"><span class="badge ${c.state.toLowerCase()}">${statusLabel(c.state)}</span><div class="card-top-actions"><span class="small-muted">${new Date(c.created_at).toLocaleDateString()}</span><button class="delete-campaign" data-id="${esc(c.id)}" data-name="${esc(c.name)}" aria-label="Delete ${esc(c.name)}" ${c.worker_active?'disabled title="Worker active; deletion becomes available when it exits"':''}>${c.worker_active&&c.state==='STOPPED'?'Stopping…':'Delete'}</button></div></div><div class="card-title">${esc(c.name)}</div><div class="card-product">${esc(c.product)} · target ${c.target_count} · discovery limit ${c.discovery_limit??'none'}</div><div class="card-stats"><div><b>${c.stats.discovered}${c.discovery_limit==null?'':` / ${c.discovery_limit}`}</b><small>Discovered</small></div><div><b>${c.stats.processed}</b><small>Processed</small></div><div><b>${c.stats.submitted}</b><small>Sent successfully*</small></div><div><b>${c.stats.errors}</b><small>Issues</small></div></div><div class="card-foot"><span>${esc(c.stage||'Campaign saved')}</span><span>${c.show_browser?'Visible browser · ':''}${c.auto_submit_authorized?'Automatic sends authorized':c.submission_authorized?'Manual send authorization':'No send authorization'}</span></div></article>`).join('');document.querySelectorAll('.campaign-card').forEach(el=>el.onclick=()=>showCampaign(el.dataset.id));document.querySelectorAll('.delete-campaign').forEach(b=>b.onclick=e=>{e.stopPropagation();deleteCampaign(b.dataset.id,b.dataset.name)})}
-async function deleteCampaign(id,name){if(!confirm(`Delete “${name}”? This permanently removes the campaign, supplier records, and processing log from this database. This cannot be undone.`))return;try{await api(`/api/campaigns/${encodeURIComponent(id)}`,{method:'DELETE'});if(activeId===id){activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden')}await loadCampaigns()}catch(err){alertMsg(err.message)}}
+async function deleteCampaign(id,name){if(!confirm(`Delete “${name}”? This permanently removes the campaign, supplier records, and processing log from this database. This cannot be undone.`))return;try{await api(`/api/campaigns/${encodeURIComponent(id)}`,{method:'DELETE'});if(activeId===id){showCampaignList({historyMode:'replace'});return}await loadCampaigns()}catch(err){alertMsg(err.message)}}
 function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 function urlLink(v){if(!v)return '<span class="small-muted">—</span>';let safe;try{const parsed=new URL(v);if(!['http:','https:'].includes(parsed.protocol))return '<span class="small-muted">—</span>';safe=parsed.href}catch{return '<span class="small-muted">—</span>'}return `<a class="link" href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${esc(v)}</a>`}
 function isMicUrl(v){try{let host=new URL(v).hostname.toLowerCase();if(host.startsWith('www.'))host=host.slice(4);return host==='made-in-china.com'||host.endsWith('.made-in-china.com')}catch{return false}}
 function externalSupplierLink(v){return !v?'<span class="small-muted">Not verified yet</span>':isMicUrl(v)?'<span class="small-muted">Rejected — Made-in-China URL is not the supplier’s external website</span>':urlLink(v)}
-async function showCampaign(id){clearTimeout(pollTimer);activeId=id;renderedDetailId=null;currentCampaignData=null;lastEventId=0;actionsSignature='';$('#campaignListView').classList.add('hidden');$('#detailView').classList.remove('hidden');await refreshDetail();if(activeId===id)scheduleCampaignPoll(id)}
+// The URL stores only the active campaign ID, never form values or selections.
+function campaignFromUrl(){
+ const id=new URL(window.location.href).searchParams.get('campaign');
+ if(id===null)return null;
+ return /^[A-Za-z0-9_-]{1,128}$/.test(id)?id:'';
+}
+function updateCampaignUrl(id,mode='push'){
+ if(mode==='none')return;
+ const url=new URL(window.location.href);
+ if(id)url.searchParams.set('campaign',id);else url.searchParams.delete('campaign');
+ const next=url.pathname+url.search+url.hash,current=window.location.pathname+window.location.search+window.location.hash;
+ if(next!==current)window.history[mode==='replace'?'replaceState':'pushState'](window.history.state,'',next);
+}
+function showCampaignList({historyMode='push'}={}){
+ updateCampaignUrl(null,historyMode);activeId=null;clearTimeout(pollTimer);currentCampaignData=null;
+ $('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');
+ loadCampaigns().catch(e=>alertMsg(e.message));
+}
+async function showCampaign(id,{historyMode='push'}={}){
+ updateCampaignUrl(id,historyMode);clearTimeout(pollTimer);activeId=id;renderedDetailId=null;currentCampaignData=null;lastEventId=0;actionsSignature='';
+ $('#campaignListView').classList.add('hidden');const detail=$('#detailView');detail.classList.remove('hidden');
+ detail.innerHTML='<button class="back" id="back">← All campaigns</button><div class="panel small-muted">Loading campaign…</div>';
+ bindDetailViewEvents();await refreshDetail();if(activeId===id)scheduleCampaignPoll(id);
+}
 function scheduleCampaignPoll(id){clearTimeout(pollTimer);pollTimer=setTimeout(async()=>{if(activeId!==id)return;await refreshDetail(true);if(activeId===id)scheduleCampaignPoll(id)},2500)}
 async function copyText(text,label){let area;try{let copied=false;try{if(navigator.clipboard?.writeText){await navigator.clipboard.writeText(text);copied=true}}catch{}if(!copied){area=document.createElement('textarea');area.value=text;area.setAttribute('readonly','');area.style.position='fixed';area.style.left='-10000px';area.style.top='0';document.body.appendChild(area);area.focus();area.select();area.setSelectionRange(0,area.value.length);copied=document.execCommand('copy');if(!copied){area.style.left='12px';area.style.top='12px';area.style.width='90vw';area.style.height='40vh';area.removeAttribute('readonly');area.focus();area.select();alertMsg(`Clipboard permission was blocked. The ${label.toLowerCase()} text is selected; press Ctrl+C to copy it.`);return}}alertMsg(`${label} copied to clipboard.`)}catch(err){alertMsg(`Could not copy ${label.toLowerCase()}: ${err.message}`)}finally{if(area?.isConnected&&area.style.left==='-10000px')area.remove()}}
 async function fetchAllEvents(campaignId){let before=0,all=[];while(true){const batch=await api(`/api/campaigns/${encodeURIComponent(campaignId)}/events?before=${before}`);if(!batch.length)break;all.push(...batch);const oldest=Math.min(...batch.map(event=>event.id));if(batch.length<200||oldest<=0)break;before=oldest}return all.sort((a,b)=>a.id-b.id)}
@@ -209,7 +232,7 @@ function bindDetailViewEvents(){
    if(!confirm(`Retry only the ${ids.length} selected supplier(s), including any hidden by filters? ${currentCampaignData?.auto_submit_authorized?'Automatic sending is enabled, so eligible inquiries may be sent.':'Automatic sending is off; forms will be prepared for review.'} Recorded Send clicks stay protected. Manual-action records with no recorded click may have uncertain or untracked earlier sends, so duplicate inquiries are possible.`))return;
    button.disabled=true;try{await api(`/api/campaigns/${encodeURIComponent(activeId)}/retry-selected`,{method:'POST',body:JSON.stringify({supplier_ids:ids})});selectedSuppliers.clear();await refreshDetail()}catch(err){alertMsg(err.message);button.disabled=false}return;
   }
-  if(button.id==='back'){activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns();return}
+  if(button.id==='back'){showCampaignList();return}
   if(button.id==='pause'){await doAction('pause');return}
   if(button.id==='resume'){await doAction(currentCampaignData?.state==='CREATED'?'start':'resume');return}
   if(button.id==='restartCampaign'){
@@ -259,12 +282,12 @@ function bindDetailViewEvents(){
  };
 }
 async function refreshDetail(silent=false){
- if(!activeId||detailRefreshInFlight)return;
- const requestedId=activeId;detailRefreshInFlight=true;
+ if(!activeId||detailRefreshInFlight.has(activeId))return;
+ const requestedId=activeId;detailRefreshInFlight.add(requestedId);let campaignLoaded=false;
  try{
   const c=await api(`/api/campaigns/${encodeURIComponent(requestedId)}`);
   if(activeId!==requestedId)return;
-  currentCampaignData=c;
+  campaignLoaded=true;currentCampaignData=c;
   if(renderedDetailId!==c.id)renderDetailShell(c);
   setTextIfChanged($('#detailCampaignName'),c.name||'');
   setTextIfChanged($('#detailProduct'),c.product||'');
@@ -280,7 +303,12 @@ async function refreshDetail(silent=false){
   setTextIfChanged($('#campaignAuthorization'),`${c.auto_submit_authorized?'Automatic sends are authorized when this campaign runs. View filters do not restrict sending.':c.submission_authorized?'Manual sends are authorized; automatic sends are off.':'Send authorization is off; no inquiries will be sent.'} Ineligible cases require attention. Selected Manual action required records without a recorded click may be retried even after an uncertain or untracked send; duplicates are possible. Unverified email details and unverified legacy phone values are not entered; a phone entered for this campaign may fill a clearly matching field. Unresolved required fields block sending. A verified inquiry form may send to an unknown or third-party public destination. Recorded Send clicks remain protected from selected retries. The product/search phrase is used for supplier discovery; only the creator’s message is placed in the inquiry-message field.`);
   const newEvents=lastEventId?await fetchEventsAfter(c.id,lastEventId):await api(`/api/campaigns/${encodeURIComponent(c.id)}/events`);
   if(activeId===requestedId)appendProcessingEvents(newEvents);
- }catch(err){if(!silent)alertMsg(err.message)}finally{detailRefreshInFlight=false}
+ }catch(err){
+  if(activeId!==requestedId)return;
+  if(!campaignLoaded&&err.status===404){showCampaignList({historyMode:'replace'});alertMsg('That campaign is no longer available.');return}
+  if(!campaignLoaded&&renderedDetailId===null){const panel=$('#detailView .panel');if(panel)panel.textContent='Unable to load campaign. Bbot will retry automatically.'}
+  if(!silent)alertMsg(err.message);
+ }finally{detailRefreshInFlight.delete(requestedId)}
 }
 let editCampaignId=null,editOriginal=null;
 function openEditCampaign(c){
@@ -314,4 +342,12 @@ $('#editCampaignForm').addEventListener('submit',async e=>{
 async function doAction(action){try{await api(`/api/campaigns/${activeId}/${action}`,{method:'POST'});await refreshDetail()}catch(e){alertMsg(e.message)}}
 const sidebarToggle=$('#sidebarToggle'),appLayout=$('.layout');
 sidebarToggle.addEventListener('click',()=>{const collapsed=appLayout.classList.toggle('sidebar-collapsed');sidebarToggle.setAttribute('aria-expanded',String(!collapsed));sidebarToggle.title=collapsed?'Expand sidebar':'Collapse sidebar';sidebarToggle.querySelector('span').textContent=collapsed?'Expand sidebar':'Collapse sidebar'});
-$('#navCampaigns').onclick=()=>{activeId=null;clearTimeout(pollTimer);$('#detailView').classList.add('hidden');$('#campaignListView').classList.remove('hidden');loadCampaigns()};loadCampaigns().catch(e=>alertMsg(e.message));
+$('#navCampaigns').onclick=()=>showCampaignList();
+window.addEventListener('popstate',()=>{
+ const id=campaignFromUrl();
+ if(id)showCampaign(id,{historyMode:'none'});
+ else {showCampaignList({historyMode:id===''?'replace':'none'});if(id==='')alertMsg('That campaign link is invalid.');}
+});
+const initialCampaign=campaignFromUrl();
+if(initialCampaign)showCampaign(initialCampaign,{historyMode:'none'});
+else {if(initialCampaign===''){updateCampaignUrl(null,'replace');alertMsg('That campaign link is invalid.')}loadCampaigns().catch(e=>alertMsg(e.message));}
