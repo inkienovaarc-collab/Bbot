@@ -1,6 +1,6 @@
 /* View-only supplier filters: never used by the discovery or submission worker. */
 (function(root){
- const attention=new Set(['HUMAN_VERIFICATION_REQUIRED','MANUAL_ACTION_REQUIRED','PREPARATION_NEEDS_REVIEW','FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED','FORM_INACCESSIBLE','FORM_NOT_FOUND','WEBSITE_NOT_FOUND','FAILED','SKIPPED']);
+ const attention=new Set(['HUMAN_VERIFICATION_REQUIRED','MANUAL_ACTION_REQUIRED','PREPARATION_NEEDS_REVIEW','FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED','FORM_INACCESSIBLE','FORM_NOT_FOUND','WEBSITE_NOT_FOUND','WEBSITE_REVIEW_REQUIRED','FAILED','SKIPPED']);
  function action(s){if(s.status==='SUBMITTED')return 'sent';if(s.status==='SUBMISSION_UNCONFIRMED')return 'unconfirmed';if(attention.has(s.status))return 'attention';return 'pending'}
  function issue(s){
   if(!attention.has(s.status))return 'none';
@@ -11,13 +11,14 @@
   if(['FORM_NOT_FOUND','FORM_INACCESSIBLE','WEBSITE_NOT_FOUND'].includes(s.status))return 'not_found';
   return attention.has(s.status)?'other':'none';
  }
+ function formFound(s){const fields=s.form_map||{},m=fields.__form__||{},roles=m.roles||[];return (roles.includes('message')&&!m.unrelated_context)||!!fields.message||(['INQUIRY_FORM_FOUND','FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED','PREPARED_FOR_REVIEW'].includes(s.status)&&!!s.inquiry_form_url&&!fields.__form__);}
  function matches(s,f){
   const country=(s.country||(s.contact_details||{}).country||'').trim().toLowerCase();
   const email=!!(s.contact_email||(s.contact_details||{}).email||(s.supplier_emails||[]).length);
   const day=(s.processed_at||'').slice(0,10);
   const evidence=s.status==='SUBMITTED'?'confirmed':s.status==='SUBMISSION_UNCONFIRMED'?'unconfirmed':'not_attempted';
   if(f.search&&!String(s.name||'').toLowerCase().includes(f.search.trim().toLowerCase()))return false;
-  if(f.status&&s.status!==f.status)return false;
+  if(f.status&&(f.status==='__form_found__'?!formFound(s):s.status!==f.status))return false;
   if(f.action&&action(s)!==f.action)return false;
   if(f.issue&&issue(s)!==f.issue)return false;
   if(f.evidence&&evidence!==f.evidence)return false;
@@ -31,7 +32,7 @@
   if(f.to&&(!day||day>f.to))return false;
   return true;
  }
- const filters={action,issue,matches};
+ const filters={action,issue,matches,formFound};
  if(typeof module!=='undefined'&&module.exports)module.exports=filters;
  else root.supplierFilters=filters;
 })(typeof globalThis==='undefined'?this:globalThis);

@@ -164,7 +164,7 @@ class FormDetectorTests(unittest.TestCase):
         self.assertIn("not marked verified", result["fields"]["email"]["value_reason"])
         self.assertIn("email", result["fields"]["__form__"]["missing_fields"])
 
-    def test_unconventional_js_form_is_found_but_destination_unverified(self):
+    def test_unconventional_js_form_requires_stable_scope(self):
         url = "https://vendor.example/contact"
         candidate = contact_candidate(url)
         candidate["conventional"] = False
@@ -173,17 +173,17 @@ class FormDetectorTests(unittest.TestCase):
         frame = _FakeFrame(url, [snapshot_with(candidate)])
         page = _FakePage(url, frame)
         result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(page, campaign()))
-        self.assertEqual(result["status"], "FORM_FOUND_DESTINATION_UNVERIFIED")
+        self.assertEqual(result["status"], "FORM_FOUND_NEEDS_REVIEW")
         self.assertIn("unknown-javascript-or-page-handler", result["fields"]["__form__"]["destination_kind"])
 
-    def test_non_submit_button_does_not_count_as_supported_send_control(self):
+    def test_explicitly_labeled_js_button_can_be_supported(self):
         candidate=contact_candidate()
         candidate["submit_button_type"]="button"
         result=score_candidate(candidate, "Contact Us")
         self.assertTrue(result["has_send"])
-        self.assertFalse(result["submit_supported"])
+        self.assertTrue(result["submit_supported"])
 
-    def test_external_form_action_is_discovered_but_not_authorized(self):
+    def test_public_external_form_action_is_eligible_after_authorization(self):
         url = "https://vendor.example/contact"
         candidate = contact_candidate(url)
         candidate["destination"] = "https://forms.example/submit"
@@ -191,7 +191,7 @@ class FormDetectorTests(unittest.TestCase):
         frame = _FakeFrame(url, [snapshot_with(candidate)])
         page = _FakePage(url, frame)
         result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(page, campaign()))
-        self.assertEqual(result["status"], "FORM_FOUND_DESTINATION_UNVERIFIED")
+        self.assertEqual(result["status"], "INQUIRY_FORM_FOUND")
         self.assertEqual(result["fields"]["__form__"]["destination_url"], "https://forms.example/submit")
 
     def test_same_origin_embedded_form_is_inspected(self):

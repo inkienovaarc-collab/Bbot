@@ -62,7 +62,7 @@ class AutomaticSendTests(unittest.TestCase):
         self.page = MagicMock(); self.page.url = self.frame.url; self.page.frames = [self.frame]; self.page.is_closed.return_value = False
         self.page.wait_for_load_state = AsyncMock(); self.page.wait_for_timeout = AsyncMock(); self.page.screenshot = AsyncMock()
         self.body = self.page.locator.return_value; self.body.inner_text = AsyncMock(side_effect=['Contact us', 'Thank you for your inquiry'])
-        context = MagicMock(); context.route = AsyncMock(); context.new_page = AsyncMock(return_value=self.page)
+        context = MagicMock(); context.route = AsyncMock(); context.route_web_socket = AsyncMock(); context.new_page = AsyncMock(return_value=self.page)
         self.browser = MagicMock(); self.browser.is_connected.return_value = True; self.browser.new_context = AsyncMock(return_value=context); self.browser.close = AsyncMock()
         self.playwright = MagicMock(); self.playwright.chromium.launch = AsyncMock(return_value=self.browser); self.playwright.stop = AsyncMock()
         factory = MagicMock(); factory.start = AsyncMock(return_value=self.playwright)
@@ -77,16 +77,14 @@ class AutomaticSendTests(unittest.TestCase):
 
     def run_auto(self): return asyncio.run(automatic_submit_supplier(self.sid))
 
-    def test_automatic_browser_blocks_cross_origin_and_private_requests(self):
-        route = MagicMock(); route.request.url = 'https://other.example/collect'; route.abort = AsyncMock(); route.continue_ = AsyncMock()
-        asyncio.run(_guard_automatic_route(route, 'https://vendor.example/contact'))
-        route.abort.assert_awaited_once(); route.continue_.assert_not_awaited()
-        allowed = MagicMock(); allowed.request.url = 'https://vendor.example/send'; allowed.abort = AsyncMock(); allowed.continue_ = AsyncMock()
-        asyncio.run(_guard_automatic_route(allowed, 'https://vendor.example/contact'))
-        allowed.continue_.assert_awaited_once(); allowed.abort.assert_not_awaited()
-        private = MagicMock(); private.request.url = 'http://127.0.0.1/private'; private.abort = AsyncMock(); private.continue_ = AsyncMock()
-        asyncio.run(_guard_automatic_route(private, 'http://127.0.0.1/'))
-        private.abort.assert_awaited_once()
+    def test_automatic_browser_allows_public_third_party_but_blocks_private_dns(self):
+        async def resolve(url): return 'other.example' in url or 'vendor.example' in url
+        for url, allowed in [('https://other.example/collect', True), ('https://vendor.example/send', True), ('http://127.0.0.1/private', False)]:
+            route = MagicMock(); route.request.url = url; route.abort = AsyncMock(); route.continue_ = AsyncMock()
+            with patch('app.engine._public_dns', side_effect=resolve):
+                asyncio.run(_guard_automatic_route(route, 'https://vendor.example/contact'))
+            if allowed: route.continue_.assert_awaited_once(); route.abort.assert_not_awaited()
+            else: route.abort.assert_awaited_once(); route.continue_.assert_not_awaited()
 
     def test_authorized_send_once_with_exact_message_and_confirmation(self):
         result = self.run_auto()
@@ -131,11 +129,48 @@ class AutomaticSendTests(unittest.TestCase):
         self.button.click.assert_not_awaited()
 
     def test_unsafe_destination_never_clicks(self):
-        supplier = db.get_supplier(self.sid); fields = supplier['form_map']; fields['__form__']['destination_same_origin'] = False
+        supplier = db.get_supplier(self.sid); fields = supplier['form_map']; fields['__form__']['destination_safe_public_http'] = False
         db.update_supplier(self.sid, form_map=fields)
         result = self.run_auto()
         self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
         self.button.click.assert_not_awaited()
+
+    def test_public_external_form_action_is_allowed_when_authorized(self):
+        supplier = db.get_supplier(self.sid); fields = supplier['form_map']
+        fields['__form__']['destination_same_origin'] = False
+        fields['__form__']['destination_url'] = 'https://forms.example/send'
+        db.update_supplier(self.sid, form_map=fields)
+        self.frame.locator.return_value.nth.return_value.get_attribute = AsyncMock(return_value='https://forms.example/send')
+        self.assertEqual(self.run_auto()['status'], 'SUBMITTED')
+        self.button.click.assert_awaited_once()
+
+    def test_authorized_js_inquiry_unknown_destination_sends_once(self):
+        supplier=db.get_supplier(self.sid); fields=supplier['form_map']; meta=fields['__form__']
+        meta.update(conventional=False,destination_kind='unknown-javascript-or-page-handler',form_selector='#inquiry',form_index=0)
+        db.update_supplier(self.sid,form_map=fields)
+        form=self.frame.locator.return_value.nth.return_value
+        self.frame.locator.return_value.first=form
+        self.button.get_attribute=AsyncMock(side_effect=lambda name: {'type':'button','formaction':'','aria-label':''}.get(name))
+        self.assertEqual(self.run_auto()['status'],'SUBMITTED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_missing_saved_selector_can_be_redetected_with_same_labeled_fields(self):
+        supplier=db.get_supplier(self.sid); fields=supplier['form_map']
+        old_meta=fields['__form__']; old_meta['form_selector']='#old'
+        db.update_supplier(self.sid,form_map=fields)
+        fresh_form=self.frame.locator.return_value.nth.return_value
+        missing=MagicMock(); missing.count=AsyncMock(return_value=0)
+        def scoped(selector):
+            wrapper=MagicMock(); wrapper.first=missing if selector=='#old' else fresh_form
+            wrapper.nth.return_value=fresh_form
+            return wrapper
+        self.frame.locator.side_effect=scoped
+        fresh={**fields,'__form__':{**old_meta,'form_selector':'#new','frame_url':self.frame.url}}
+        detector=MagicMock(); detector.detect=AsyncMock(return_value={'status':'INQUIRY_FORM_FOUND','fields':fresh})
+        with patch('app.engine.InquiryFormDetector',return_value=detector):
+            self.assertEqual(self.run_auto()['status'],'SUBMITTED')
+        detector.detect.assert_awaited_once(); self.button.click.assert_awaited_once()
 
     def test_paused_campaign_waits_until_resumed(self):
         with db.connect() as c: c.execute("UPDATE campaigns SET state='PAUSED' WHERE id='c1'")

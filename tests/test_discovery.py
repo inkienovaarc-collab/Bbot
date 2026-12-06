@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from pydantic import ValidationError
 from app import db
-from app.engine import (_add_saved_listing_hints, _advance_supplier_page, _choose_supplier_work, _collect_supplier_pages, _listing_supplier_name, _profile_key,
+from app.engine import (_reidentify_supplier, _add_saved_listing_hints, _advance_supplier_page, _choose_supplier_work, _collect_supplier_pages, _listing_supplier_name, _profile_key,
                         _same_supplier_results_route, _supplier_result_rows, _next_supplier_control,
                         _navigate_to_supplier_page)
 from app.main import CampaignEdit, CampaignIn, create_campaign, edit_campaign
@@ -170,6 +170,18 @@ class SupplierDiscoveryTests(unittest.TestCase):
         with patch('app.engine._advance_supplier_page', new_callable=AsyncMock) as advance:
             self.assertIsNone(asyncio.run(_collect_supplier_pages(page,'c1',FIRST)))
             advance.assert_not_awaited()
+
+    def test_reidentify_scans_current_pages_if_saved_page_shifted(self):
+        page=MagicMock(); page.url=FIRST; page.index=0
+        supplier={'profile_url':'https://target.en.made-in-china.com'}; link=object()
+        async def goto(p, url): p.index=0
+        async def navigate(p, url, index): p.index=index
+        async def find(p, s): return link if p.index==2 else None
+        async def rows(p): return [{'profile_url':f'https://vendor{p.index}.en.made-in-china.com'}]
+        async def advance(p, url): p.index+=1; return p.index<=2
+        with patch('app.engine._safe_goto',side_effect=goto), patch('app.engine._navigate_to_supplier_page',side_effect=navigate), patch('app.engine._find_supplier_profile_link',side_effect=find), patch('app.engine._supplier_result_rows',side_effect=rows), patch('app.engine._advance_supplier_page',side_effect=advance), patch('app.engine._challenge',new_callable=AsyncMock,return_value=False):
+            self.assertIs(asyncio.run(_reidentify_supplier(page,FIRST,supplier,1)),link)
+        self.assertEqual(page.index,2)
 
     def test_replay_finds_later_page_without_substituting_a_link(self):
         page = MagicMock()

@@ -86,6 +86,10 @@ def init_db():
             c.execute("ALTER TABLE suppliers ADD COLUMN listing_page INTEGER")
         if "listing_product" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN listing_product TEXT")
+        if "website_source" not in supplier_columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN website_source TEXT NOT NULL DEFAULT ''")
+        if "website_evidence" not in supplier_columns:
+            c.execute("ALTER TABLE suppliers ADD COLUMN website_evidence TEXT NOT NULL DEFAULT ''")
         if "processed_at" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN processed_at TEXT NOT NULL DEFAULT ''")
 
@@ -173,7 +177,7 @@ def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: 
                 stage='Search phrase changed; rediscovery required before preparation or sending',
                 attempts=0,updated_at=? WHERE campaign_id=? AND COALESCE(submission_timestamp,'')=''
                 AND status NOT IN ('SUBMITTED','SUBMISSION_UNCONFIRMED','HUMAN_VERIFICATION_REQUIRED',
-                'PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED','SKIPPED')""", (now(), campaign_id))
+                'PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED','WEBSITE_REVIEW_REQUIRED','SKIPPED')""", (now(), campaign_id))
             stale_count = cur.rowcount
         auth_change = " Automatic sending enabled." if will_auto_enable else (" Automatic sending disabled." if not new_auto and old["auto_submit_authorized"] else "")
         message = f"Campaign inquiry details updated; {stale_count} unsent supplier record(s) require rediscovery." + auth_change + " No inquiry was sent."
@@ -187,16 +191,16 @@ def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
         campaign_row = c.execute("SELECT state FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         if campaign_row is None or campaign_row["state"] not in ("COMPLETED", "FAILED", "STOPPED"):
             return False, 0, 0
-        protected = ("SUBMITTED", "SUBMISSION_UNCONFIRMED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "SKIPPED")
+        protected = ("SUBMITTED", "SUBMISSION_UNCONFIRMED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "WEBSITE_REVIEW_REQUIRED", "SKIPPED")
         protected_count = c.execute(
-            "SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND (status IN (?,?,?,?,?,?) OR COALESCE(submission_timestamp,'')!='')",
+            "SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND (status IN (?,?,?,?,?,?,?) OR COALESCE(submission_timestamp,'')!='')",
             (campaign_id, *protected),
         ).fetchone()[0]
         cursor = c.execute(
             """UPDATE suppliers SET status='DISCOVERED',stage='Campaign restart queued',error='',attempts=0,
-               contact_now_target_url='',website_url='',contact_page_url='',inquiry_form_url='',country='',contact_email='',
+               contact_now_target_url='',website_url='',website_source='',website_evidence='',contact_page_url='',inquiry_form_url='',country='',contact_email='',
                contact_details='{}',supplier_emails='[]',form_map='{}',processed_at='',updated_at=?
-               WHERE campaign_id=? AND status NOT IN (?,?,?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
+               WHERE campaign_id=? AND status NOT IN (?,?,?,?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
             (now(), campaign_id, *protected),
         )
         c.execute("UPDATE campaigns SET state='CREATED',error='',stage='Restart queued',updated_at=? WHERE id=?", (now(), campaign_id))
@@ -216,7 +220,7 @@ def suppliers(campaign_id: str):
 
 
 def update_supplier(supplier_id: int, **fields: Any):
-    allowed = {"name", "contact_now_target_url", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "contact_details", "supplier_emails", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts", "processed_at"}
+    allowed = {"name", "contact_now_target_url", "website_url", "contact_page_url", "inquiry_form_url", "country", "contact_email", "contact_details", "supplier_emails", "website_source", "website_evidence", "status", "submission_timestamp", "submission_confirmation", "error", "stage", "form_map", "attempts", "processed_at"}
     fields = {k: (json.dumps(v, ensure_ascii=False) if k in ("form_map", "contact_details", "supplier_emails") else v) for k, v in fields.items() if k in allowed}
     if not fields: return
     fields["updated_at"] = now()
@@ -233,7 +237,7 @@ def stats(campaign_id: str):
     with connect() as c:
         rows = c.execute("SELECT status,COUNT(*) n FROM suppliers WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
     by = {r["status"]: r["n"] for r in rows}
-    issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
+    issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "WEBSITE_NOT_FOUND", "WEBSITE_REVIEW_REQUIRED", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
     return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED")),
             "submitted": by.get("SUBMITTED", 0), "unconfirmed": by.get("SUBMISSION_UNCONFIRMED", 0),
             "skipped": by.get("SKIPPED", 0), "errors": sum(by.get(status, 0) for status in issue_statuses),

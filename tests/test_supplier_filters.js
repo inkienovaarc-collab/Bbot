@@ -16,4 +16,10 @@ assert.equal(matches({name:'New',status:'FORM_FOUND_FIELD_MAPPING_INCOMPLETE'}, 
 assert.equal(issue({status:'FORM_FOUND_DESTINATION_UNVERIFIED'}),'destination');
 assert.equal(action({status:'DISCOVERED'}),'pending');
 assert.equal([sent,need,uncertain].filter(s=>matches(s,{})).length,3);
+assert.equal(matches({status:'MANUAL_ACTION_REQUIRED',form_map:{__form__:{roles:['email','message']}}},{status:'__form_found__'}),true);
+assert.equal(matches({status:'HUMAN_VERIFICATION_REQUIRED',form_map:{__form__:{roles:['email','message']}}},{status:'__form_found__'}),true);
+assert.equal(matches({status:'HUMAN_VERIFICATION_REQUIRED'},{status:'__form_found__'}),false);
+assert.equal(matches({status:'FORM_NOT_FOUND',inquiry_form_url:'https://vendor.example/contact'},{status:'__form_found__'}),false);
+assert.equal(matches({status:'FORM_FOUND_FIELD_MAPPING_INCOMPLETE',form_map:{__form__:{roles:['message']}}},{status:'__form_found__'}),true);
+assert.equal(matches({status:'FORM_FOUND_FIELD_MAPPING_INCOMPLETE',inquiry_form_url:'https://vendor.example',form_map:{__form__:{roles:[],score:10}}},{status:'__form_found__'}),false);
 console.log('Supplier filter tests passed.');

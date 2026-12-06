@@ -138,9 +138,16 @@ _DOM_SCAN = r"""() => {
  const selectorForRoot=(node, all)=>{
    if (node.id) return {css:'#'+CSS.escape(node.id), index:0};
    const name=attr(node,'name');
-   if (name) return {css:'form[name='+JSON.stringify(name)+']', index:0};
+   if (name && node.tagName==='FORM') return {css:'form[name='+JSON.stringify(name)+']', index:0};
    if (node.tagName==='FORM') return {css:'form', index:nthIndex(all,node)};
-   return {css:'', index:-1};
+   // Deterministic DOM path for a JS-driven inquiry group without a form tag.
+   const parts=[]; let cur=node;
+   while (cur && cur.nodeType===1 && cur!==document.documentElement) {
+     let i=1, prev=cur.previousElementSibling;
+     while(prev){if(prev.tagName===cur.tagName)i++;prev=prev.previousElementSibling;}
+     parts.unshift(cur.tagName.toLowerCase()+':nth-of-type('+i+')'); cur=cur.parentElement;
+   }
+   return {css:parts.length?'html > '+parts.join(' > '):'', index:0};
  };
  const candidateRows=[];
  const formIndex=el=>nthIndex(forms,el);
@@ -161,7 +168,7 @@ _DOM_SCAN = r"""() => {
    if (destinationFromButton) action=attr(submitButton,'formaction');
    let destination='';
    try { destination=new URL(action || location.href, location.href).href; } catch (_) { destination=''; }
-   const formSelector=form ? selectorForRoot(form,forms) : {css:'',index:-1};
+   const formSelector=selectorForRoot(form || root,forms);
    const rootText=[textOf(root),attr(root,'aria-label'),attr(root,'title'),attr(root,'name'),attr(root,'class'),attr(root,'role')].filter(Boolean).join(' ').slice(0,2200);
    candidateRows.push({
      conventional:!!form, form_selector:formSelector.css, form_index:formSelector.index,
@@ -294,8 +301,8 @@ def score_candidate(candidate: dict, page_context: str = "") -> dict:
     submit_button_enabled = candidate.get("submit_button_enabled", bool(candidate.get("submit_label")))
     submit_button_tag = candidate.get("submit_button_tag", "button" if candidate.get("submit_label") else "")
     submit_button_type = _normalize(candidate.get("submit_button_type", ""))
-    submit_supported = ((submit_button_tag == "button" and submit_button_type in ("", "submit")) or
-                        (submit_button_tag == "input" and submit_button_type == "submit"))
+    submit_supported = ((submit_button_tag == "button" and submit_button_type in ("", "submit", "button")) or
+                        (submit_button_tag == "input" and submit_button_type in ("submit", "button")))
     if has_send: score += 15
     has_contact_context = bool(_CONTACT_CONTEXT.search(context))
     if has_contact_context: score += 10
@@ -499,7 +506,7 @@ class InquiryFormDetector:
                 "form_selector":best["form_selector"], "form_index":best["form_index"],
                 "frame_url":best["frame_url"], "frame_name":best.get("frame_name",""), "frame_origin_same":best["frame_origin_same"],
                 "destination_url":urljoin(best["frame_url"], best.get("destination") or best["frame_url"]),
-                "destination_kind":"submit-button-formaction" if best.get("destination_from_button") else "form-action" if best.get("conventional") else "unknown-javascript-or-page-handler",
+                "destination_kind":"submit-button-formaction" if best.get("destination_from_button") else "form-action" if best.get("conventional") and best.get("action") else "unknown-javascript-or-page-handler",
                 "destination_from_button":best.get("destination_from_button",False),
                 "destination_host":urlparse(urljoin(best["frame_url"], best.get("destination") or best["frame_url"])).hostname or "",
                 "missing_fields":missing, "required_unmapped_fields":required_unmapped, "validation_errors":validation_errors,
@@ -520,8 +527,10 @@ class InquiryFormDetector:
             status = "FORM_FOUND_FIELD_MAPPING_INCOMPLETE"
         elif validation_errors:
             status = "FORM_FOUND_VALIDATION_FAILED"
-        elif not destination_safe or not destination_same_origin or not best["conventional"]:
+        elif not destination_safe:
             status = "FORM_FOUND_DESTINATION_UNVERIFIED"
+        elif not best.get("form_selector"):
+            status = "FORM_FOUND_NEEDS_REVIEW"
         elif best["score"] < 80:
             status = "FORM_FOUND_NEEDS_REVIEW"
         else:
@@ -545,8 +554,8 @@ class InquiryFormDetector:
         if meta["unclassified_fields"]:
             detail_parts.append("Unclassified visible fields: " + "; ".join(f"{f['tag']} {f['label']}" for f in meta["unclassified_fields"][:8]) + ".")
         if validation_errors: detail_parts.append("Validation: " + "; ".join(validation_errors) + ".")
-        if meta["destination_kind"] == "unknown-javascript-or-page-handler": detail_parts.append("Submission destination is not exposed by a conventional form action; no submission is enabled.")
-        elif not destination_same_origin: detail_parts.append(f"Form destination is external ({urlparse(destination).hostname or 'unknown'}) and requires review; no submission is enabled.")
+        if meta["destination_kind"] == "unknown-javascript-or-page-handler": detail_parts.append("The actual script submission destination is unknown and may be a third party.")
+        elif not destination_same_origin: detail_parts.append(f"Form destination is external ({urlparse(destination).hostname or 'unknown'}).")
         diagnostics["selected_candidate"] = {"score":best["score"],"confidence":best["confidence"],"roles":best.get("roles",[]),
                                                "submit_label":best.get("submit_label",""),"destination":destination[:300],
                                                "conventional":best.get("conventional",False),"missing_fields":missing,

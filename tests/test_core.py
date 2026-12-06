@@ -54,6 +54,8 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(_contact_link_score("Technical support"), 0)
         self.assertTrue(_same_supplier_site("https://www.shunshiglobal.com/contact-us/", "shunshiglobal.com"))
         self.assertTrue(_same_supplier_site("https://contact.vendor.example/", "vendor.example"))
+        self.assertFalse(_same_supplier_site("https://example/", "vendor.example"))
+        self.assertFalse(_same_supplier_site("https://co.uk/", "supplier.co.uk"))
         self.assertFalse(_same_supplier_site("https://vendor-example.attacker.test/", "vendor.example"))
 
     def test_external_supplier_website_must_leave_made_in_china(self):
@@ -436,6 +438,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         page.is_closed.return_value = False
         page.locator.return_value.inner_text = AsyncMock(return_value="Contact us")
         context = MagicMock()
+        context.route_web_socket = AsyncMock()
         context.route = AsyncMock()
         context.new_page = AsyncMock(return_value=page)
         browser = MagicMock()
@@ -470,6 +473,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         page = MagicMock()
         page.is_closed.return_value = False
         context = MagicMock()
+        context.route_web_socket = AsyncMock()
         context.route = AsyncMock()
         context.new_page = AsyncMock(return_value=page)
         browser = MagicMock()
