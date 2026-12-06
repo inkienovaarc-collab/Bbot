@@ -149,6 +149,41 @@ class CampaignNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.page.locator('#retrySelectedSuppliers').is_disabled())
         self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
 
+    async def test_copy_filtered_list_matches_visible_rows_and_preserves_full_copy(self):
+        self.campaigns['one']['suppliers']=[
+            {'id':1,'name':'Alpha Works','status':'MANUAL_ACTION_REQUIRED','country':'China','retry_eligible':True},
+            {'id':2,'name':'Beta Works','status':'MANUAL_ACTION_REQUIRED','country':'India','retry_eligible':True},
+            {'id':3,'name':'Gamma','status':'DISCOVERED','country':'China','retry_eligible':True},
+        ]
+        await self.page.add_init_script("Object.defineProperty(navigator, 'clipboard', {value:{writeText: async text => {window.copiedText=text}}})")
+        await self.page.goto('https://fixture.test/?campaign=one')
+        await self.assert_campaign('First campaign')
+        await self.page.locator('#supplierBody tr[data-supplier-id]').nth(2).wait_for(state='attached')
+        await self.page.locator('.select-supplier').nth(1).check()
+        await self.page.locator('#supplierFilters select[name="status"]').select_option('MANUAL_ACTION_REQUIRED')
+        await self.page.locator('#supplierFilters select[name="country"]').select_option('China')
+        self.assertEqual(await self.page.locator('#supplierBody tr[data-supplier-id]').count(),1)
+        await self.page.locator('#copyFilteredSuppliers').click()
+        copied=await self.page.evaluate('window.copiedText')
+        self.assertIn('Filtered supplier list (1 of 3 suppliers)',copied)
+        self.assertIn('Alpha Works',copied)
+        self.assertNotIn('Beta Works',copied)
+        self.assertNotIn('Gamma',copied)
+        await self.page.locator('#copySupplierReview').click()
+        full=await self.page.evaluate('window.copiedText')
+        self.assertTrue(all(name in full for name in ('Alpha Works','Beta Works','Gamma')))
+        await self.page.locator('#supplierFilters input[name="search"]').fill('no match')
+        await self.page.locator('#copyFilteredSuppliers').click()
+        self.assertIn('No suppliers match',await self.page.locator('#alert').inner_text())
+        self.assertEqual(await self.page.evaluate('window.copiedText'),full)
+        await self.page.locator('#supplierFilters button[type="reset"]').click()
+        await self.page.wait_for_function("document.querySelectorAll('#supplierBody tr[data-supplier-id]').length === 3")
+        await self.page.locator('#copyFilteredSuppliers').click()
+        copied=await self.page.evaluate('window.copiedText')
+        self.assertIn('Filtered supplier list (3 of 3 suppliers)',copied)
+        self.assertTrue(all(name in copied for name in ('Alpha Works','Beta Works','Gamma')))
+        self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
+
     async def test_supplier_table_shows_all_rows_and_keeps_both_horizontal_scrollbars(self):
         self.campaigns['one']['suppliers']=[{'id':i,'name':f'Supplier {i}','status':'DISCOVERED','retry_eligible':True,
             'profile_url':f'https://supplier{i}.en.made-in-china.com/'} for i in range(1,31)]

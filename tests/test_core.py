@@ -215,7 +215,8 @@ class CoreTests(unittest.TestCase):
         self.assertIn("filters.addEventListener('input',updateFilteredRows)", script)
         self.assertIn("filters.addEventListener('change',updateFilteredRows)", script)
         self.assertIn("filters.addEventListener('reset',()=>setTimeout(updateFilteredRows,0))", script)
-        self.assertIn('supplierFilters.matchingSuppliers(all,f)', script)
+        self.assertIn('const suppliers=filteredSuppliers(c,form)', script)
+        self.assertIn('supplierFilters.matchingSuppliers(c.suppliers||[]', script)
         self.assertIn('supplierFilters.countLabel(suppliers.length,all.length)', script)
 
     def test_edit_campaign_ui_exposes_target_and_message(self):
