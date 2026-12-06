@@ -14,6 +14,8 @@ From the repository root with the project's virtual environment active:
 ```text
 python -m unittest discover -s tests -v
 node tests/test_supplier_filters.js
+node tests/test_form_validation.js
+node tests/test_supplier_review_table.js
 node tests/test_supplier_dom.js
 ```
 
@@ -59,3 +61,7 @@ Offline mocked-browser tests cover optional unverified email, clearing partial o
 ## Verification page evidence
 
 Offline tests exercise read-only detection on a visible contact form with a verification field, an opaque challenge with no form, detector failure, and a challenge on the supplier homepage. The verification status remains protected and never triggers a send. The Form found filter includes verification records even when a challenge appeared before a form was confirmed. Existing records with no stored mapping are not silently rescanned.
+
+## Supplier review contact display
+
+Offline UI fixtures verify that the review table has seven columns, hides the Made-in-China Contact Us column, and displays only deduplicated non-excluded email addresses from all stored supplier-email sources. Gmail/Googlemail, Outlook, Yahoo, 163.com and QQ domains and their subdomains are excluded from this table display, including common regional Outlook/Yahoo domains. The display rule does not alter stored data, email-availability filtering, copied reviews, exports, discovery or sends.
