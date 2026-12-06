@@ -123,6 +123,14 @@ class AutomaticSendTests(unittest.TestCase):
         self.assertFalse(result.get('submission_timestamp'))
         self.button.click.assert_not_awaited()
 
+    def test_verification_appearing_at_submit_remains_verification_required(self):
+        with patch('app.engine._challenge', new_callable=AsyncMock, side_effect=[False,False,True]):
+            result = self.run_auto()
+        self.assertEqual(result['status'], 'HUMAN_VERIFICATION_REQUIRED')
+        self.assertIn('message', result['form_map'])
+        self.assertFalse(result.get('submission_timestamp'))
+        self.button.click.assert_not_awaited()
+
     def test_missing_required_field_before_click_requires_attention(self):
         with db.connect() as c: c.execute("UPDATE campaigns SET email_verified=0 WHERE id='c1'")
         result = self.run_auto()

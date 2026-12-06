@@ -11,7 +11,7 @@ from pathlib import Path
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
 
 from . import db, website_search
-from .form_detector import InquiryFormDetector
+from .form_detector import InquiryFormDetector, _is_verification_field
 from .form_utils import build_inquiry_message
 
 MIC = "https://www.made-in-china.com/"
@@ -891,8 +891,22 @@ async def _visible_navigation_summary(page, limit: int = 25) -> str:
 async def _challenge(page) -> bool:
     try:
         text = (await page.locator("body").inner_text(timeout=2000)).lower()
-    except Exception: return False
-    return any(token in text for token in ("verify you are human", "security verification", "enter the code", "captcha", "verification code", "verify code", "valid code", "one-time password", "otp verification", "sign in to continue", "log in to continue", "session expired"))
+    except Exception:
+        text = ""
+    if any(token in text for token in ("verify you are human", "security verification", "enter the code", "captcha", "verification code", "verify code", "valid code", "one-time password", "otp verification", "sign in to continue", "log in to continue", "session expired")):
+        return True
+    # Some forms expose the challenge only via an input placeholder or name.
+    # Read visible attributes only; never interact with or solve the control.
+    try:
+        controls = page.locator('input[placeholder*="code" i],input[aria-label*="code" i],input[name*="code" i],input[id*="code" i],input[name*="captcha" i],input[id*="captcha" i],input[placeholder*="captcha" i],input[aria-label*="captcha" i],input[title*="code" i],input[title*="captcha" i],input[placeholder*="otp" i],input[aria-label*="otp" i],input[title*="otp" i],input[name*="otp" i],input[id*="otp" i]')
+        for index in range(min(await controls.count(), 100)):
+            control = controls.nth(index)
+            if not await control.is_visible(): continue
+            attrs = {key.replace('-', '_'): await control.get_attribute(key) or '' for key in ('placeholder','aria-label','name','id','title')}
+            if _is_verification_field(attrs): return True
+    except Exception:
+        pass
+    return False
 
 
 async def _save_screenshot(page, path: str, campaign_id: str, stage: str, supplier_id: int | None = None):
@@ -903,6 +917,45 @@ async def _save_screenshot(page, path: str, campaign_id: str, stage: str, suppli
         db.log(campaign_id, f"Diagnostic screenshot failed; continuing workflow: {e}", stage, "WARNING", supplier_id)
 
 
+
+async def _record_website_challenge(page, campaign: dict, supplier_id: int, website: str,
+                                    contact_url: str, *, on_contact_page: bool):
+    """Save a verification stop first, then inspect already-visible evidence only.
+
+    The detector reads the DOM and may scroll; it never fills, submits, solves a
+    challenge, or follows a link. Failures leave the verification stop intact.
+    """
+    campaign_id = campaign["id"]
+    update = {"status": "HUMAN_VERIFICATION_REQUIRED", "website_url": website,
+              "contact_page_url": contact_url, "stage": "Verification required",
+              "error": "Human verification challenge detected on " + ("contact page." if on_contact_page else "supplier website.")}
+    if on_contact_page: update["inquiry_form_url"] = page.url
+    db.update_supplier(supplier_id, **update)
+    db.log(campaign_id, "Human verification required; no challenge or inquiry was submitted. Inspecting visible form evidence only.", "FORM", "WARNING", supplier_id)
+    try:
+        emails = await _emails_from_page(page, (campaign.get("reply_email", ""),))
+        merged = _merge_supplier_emails(db.get_supplier(supplier_id).get("supplier_emails", []), emails)
+        db.update_supplier(supplier_id, supplier_emails=merged)
+    except Exception as exc:
+        db.log(campaign_id, f"Could not capture public emails from verification page: {type(exc).__name__}", "FORM", "WARNING", supplier_id)
+    try:
+        detection = await InquiryFormDetector().detect(page, campaign)
+        form_map = detection.get("fields") or {}
+        candidate = (form_map.get("__form__") or {}).get("score") is not None
+        if candidate: form_map["__form__"]["verification_required"] = True
+        existing = db.get_supplier(supplier_id).get("form_map") or {}
+        # Never destroy previously saved form evidence if this scan finds none.
+        if candidate or not existing:
+            update = {"form_map": form_map}
+            if candidate and not on_contact_page: update["inquiry_form_url"] = page.url
+            db.update_supplier(supplier_id, **update)
+        diagnostic = json.dumps(detection.get("diagnostics", {}), ensure_ascii=False, separators=(",", ":"))
+        db.log(campaign_id, f"Verification-page form inspection status={detection.get('status')}; {detection.get('summary', '')} Diagnostics: {diagnostic}", "FORM", "WARNING", supplier_id)
+        if candidate:
+            await _save_screenshot(page, f"data/{campaign_id}-supplier-{supplier_id}-inquiry-form.png", campaign_id, "FORM", supplier_id)
+    except Exception as exc:
+        db.log(campaign_id, f"Verification-page form inspection failed; verification status retained: {type(exc).__name__}: {str(exc)[:250]}", "FORM", "WARNING", supplier_id)
+
 async def _process_supplier_website(context, website_page, supplier: dict, campaign_id: str, contact_url: str):
     """Inspect an already corroborated supplier site using the shared form workflow."""
     c = db.campaign(campaign_id)
@@ -911,8 +964,8 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
     website = website_page.url
     if not _safe_public_url(website): raise RuntimeError("Website link did not resolve to a safe public HTTP(S) website")
     if await _challenge(website_page):
-        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", website_url=website, error="Human verification challenge detected on supplier website.", stage="Verification required")
-        db.log(campaign_id, "Human verification required on supplier website", "WEBSITE", "WARNING", sid); return
+        await _record_website_challenge(website_page, c, sid, website, contact_url, on_contact_page=False)
+        return
     duplicate = next((other for other in db.suppliers(campaign_id) if other["id"] != sid and other["website_url"] and _host(other["website_url"]) == _host(website) and (other.get("submission_timestamp") or other["status"] in ("INQUIRY_FORM_FOUND", "PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED", "READY_FOR_SUBMISSION", "SUBMISSION_UNCONFIRMED", "SUBMITTED"))), None)
     if duplicate:
         db.update_supplier(sid, status="SKIPPED", website_url=website, contact_page_url=contact_url, error=f"Duplicate official website already recorded for supplier #{duplicate['id']}", stage="Duplicate supplier skipped")
@@ -942,8 +995,8 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
         db.log(campaign_id, f"No qualifying supplier-site contact navigation was found; no unrelated form was used. Visible nav controls: {nav_summary or '(none detected)'}", "OFFICIAL_CONTACT", "WARNING", sid)
         return
     if await _challenge(form_page):
-        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", website_url=website, contact_page_url=contact_url, inquiry_form_url=contact_form_url, error="Human verification challenge detected on contact page.", stage="Verification required")
-        db.log(campaign_id, "Human verification required on official Contact Us page", "FORM", "WARNING", sid); return
+        await _record_website_challenge(form_page, c, sid, website, contact_url, on_contact_page=True)
+        return
     form_emails = await _emails_from_page(form_page, (c.get("reply_email", ""),))
     supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), form_emails)
     db.update_supplier(sid, supplier_emails=supplier_emails)
@@ -952,10 +1005,18 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
     detection = await InquiryFormDetector().detect(form_page, c)
     form_map = detection["fields"]
     detection_status = detection["status"]
+    if detection_status == "HUMAN_VERIFICATION_REQUIRED" or await _challenge(form_page):
+        # A challenge can appear while the detector waits for a dynamic form.
+        # Keep the already-inspected mapping, but never prepare or send it.
+        form_map.setdefault("__form__", {})["verification_required"] = True
+        detection_status = "HUMAN_VERIFICATION_REQUIRED"
     diag = detection.get("diagnostics", {})
     diag_summary = json.dumps(diag, ensure_ascii=False, separators=(",", ":"))
     candidate = (form_map.get("__form__") or {}).get("score") is not None
+    if detection_status == "HUMAN_VERIFICATION_REQUIRED":
+        detection["summary"] = "Human verification detected; no inquiry was sent. " + detection["summary"]
     stage_by_status = {
+        "HUMAN_VERIFICATION_REQUIRED": "Verification required; form inspection complete",
         "INQUIRY_FORM_FOUND": "Official inquiry form found and validated for preparation",
         "FORM_FOUND_FIELD_MAPPING_INCOMPLETE": "Form found; required field mapping incomplete",
         "FORM_FOUND_NEEDS_REVIEW": "Form candidate found; confidence requires review",
@@ -1683,7 +1744,8 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                 await _close_prepared_session(supplier_id)
             else:
                 # No click occurred, so it is safe to require a fresh prepare/review; never silently send on retry.
-                restore_status = "MANUAL_ACTION_REQUIRED" if automatic else (meta.get("detected_status") or "INQUIRY_FORM_FOUND")
+                restore_status = ("HUMAN_VERIFICATION_REQUIRED" if "human verification" in str(exc).lower() else
+                                  "MANUAL_ACTION_REQUIRED" if automatic else (meta.get("detected_status") or "INQUIRY_FORM_FOUND"))
                 db.update_supplier(supplier_id, status=restore_status, submission_timestamp="", error=str(exc)[:600], stage="Send checks stopped before click; manual attention required" if automatic else "Approval checks failed before click; review and prepare again")
                 db.log(c["id"], f"Send checks stopped before any submit click; no inquiry was sent: {exc}", "SUBMIT", "WARNING", supplier_id)
                 await _close_prepared_session(supplier_id)

@@ -237,10 +237,25 @@ def _field_required(field: dict) -> bool:
     return any(re.search(r"(?:^\s*\*|\*\s*$|\(\s*(?:\*|required)\s*\)|\brequired\b)", str(h or ""), re.I) for h in hints)
 
 
+_VERIFICATION_FIELD = re.compile(
+    r"\b(?:captcha|re[ -]?captcha|hcaptcha|verify\s*(?:code|image)|verification\s*(?:code|image)|security\s*code|one[ -]?time\s*(?:password|code)|otp)\b",
+    re.I,
+)
+
+
+def _is_verification_field(field: dict) -> bool:
+    # Do not include nearby container text: it can contain other fields' labels.
+    hints = [*(field.get("labels") or []), *(field.get(key, "") for key in
+             ("placeholder", "aria_label", "aria_labelledby", "name", "id", "title"))]
+    # Common machine names such as verify_code and captchaInput.
+    return any(_VERIFICATION_FIELD.search(re.sub(r"[_-]+", " ", re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", str(h or "")))) for h in hints)
+
+
 def classify_field(field: dict, candidate_context: str = "", group_roles: set[str] | None = None) -> tuple[str | None, str]:
     """Return (role, source); uses explicit semantics first, then safe structure."""
     tag = _normalize(field.get("tag"))
     typ = _normalize(field.get("type"))
+    if _is_verification_field(field): return None, "human-verification-control"
     role_attr = _normalize(field.get("role"))
     if typ in {"hidden","submit","button","reset","image","checkbox","radio","password","search","file","date","color","range"}:
         return None, "non-inquiry-control-type"
@@ -527,13 +542,16 @@ class InquiryFormDetector:
                 "submit_button_tag":best.get("submit_button_tag",""), "submit_button_type":best.get("submit_button_type",""),
                 "submit_button_selector":best.get("submit_button_selector",""), "submit_button_index":best.get("submit_button_index",-1),
                 "submit_supported":best.get("submit_supported",False), "roles":best.get("roles",[]),
-                "related_group":best.get("related_group",False), "unrelated_context":best.get("unrelated_context",False)}
+                "related_group":best.get("related_group",False), "unrelated_context":best.get("unrelated_context",False),
+                "verification_required":any(f.get("classification_source") == "human-verification-control" for f in best.get("fields", []))}
         destination = meta["destination_url"]
         destination_safe = _safe_public_url(destination)
         destination_same_origin = _same_origin(destination, best["frame_url"])
         meta["destination_safe_public_http"] = destination_safe
         meta["destination_same_origin"] = destination_same_origin
-        if missing or required_unmapped:
+        if meta["verification_required"]:
+            status = "HUMAN_VERIFICATION_REQUIRED"
+        elif missing or required_unmapped:
             status = "FORM_FOUND_FIELD_MAPPING_INCOMPLETE"
         elif validation_errors:
             status = "FORM_FOUND_VALIDATION_FAILED"
@@ -559,6 +577,7 @@ class InquiryFormDetector:
         fields["__diagnostics__"] = diagnostics
         detail_parts = [f"Form candidate score {best['score']}/100 ({best['confidence']} confidence).",
                         f"Classified fields: {', '.join(best.get('roles',[])) or 'none'}."]
+        if meta["verification_required"]: detail_parts.append("Human verification control detected; no verification or submission was attempted.")
         if missing: detail_parts.append("Required inquiry values are missing or unverified: " + ", ".join(missing) + ".")
         if required_unmapped: detail_parts.append("Required supplier fields were not safely mapped or have no verified campaign value: " + "; ".join(required_unmapped[:8]) + ".")
         if meta["unclassified_fields"]:

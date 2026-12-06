@@ -18,16 +18,16 @@ assert.equal(action({status:'DISCOVERED'}),'pending');
 assert.equal([sent,need,uncertain].filter(s=>matches(s,{})).length,3);
 assert.equal(matches({status:'MANUAL_ACTION_REQUIRED',form_map:{__form__:{roles:['email','message']}}},{status:'__form_found__'}),true);
 assert.equal(matches({status:'HUMAN_VERIFICATION_REQUIRED',form_map:{__form__:{roles:['email','message']}}},{status:'__form_found__'}),true);
-assert.equal(matches({status:'HUMAN_VERIFICATION_REQUIRED'},{status:'__form_found__'}),false);
+assert.equal(matches({status:'HUMAN_VERIFICATION_REQUIRED'},{status:'__form_found__'}),true);
 assert.equal(matches({status:'FORM_NOT_FOUND',inquiry_form_url:'https://vendor.example/contact'},{status:'__form_found__'}),false);
 assert.equal(matches({status:'FORM_FOUND_FIELD_MAPPING_INCOMPLETE',form_map:{__form__:{roles:['message']}}},{status:'__form_found__'}),true);
 assert.equal(matches({status:'FORM_FOUND_FIELD_MAPPING_INCOMPLETE',inquiry_form_url:'https://vendor.example',form_map:{__form__:{roles:[],score:10}}},{status:'__form_found__'}),true);
-for(const status of ['FORM_FOUND','FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED','FORM_FOUND_FUTURE_STATUS','INQUIRY_FORM_FOUND','PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED']){
+for(const status of ['FORM_FOUND','FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED','FORM_FOUND_FUTURE_STATUS','INQUIRY_FORM_FOUND','PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED','HUMAN_VERIFICATION_REQUIRED']){
  assert.equal(matches({status},{status:'__form_found__'}),true,`${status} should be included even without metadata`);
 }
 assert.equal(matches({status:'FAILED',form_map:{__form__:{score:35}}},{status:'__form_found__'}),true);
 assert.equal(matches({status:'SUBMISSION_UNCONFIRMED',form_map:{message:{value:'draft'}}},{status:'__form_found__'}),true);
-for(const status of ['FORM_NOT_FOUND','FORM_INACCESSIBLE','WEBSITE_NOT_FOUND','DISCOVERED','FAILED','HUMAN_VERIFICATION_REQUIRED']){
+for(const status of ['FORM_NOT_FOUND','FORM_INACCESSIBLE','WEBSITE_NOT_FOUND','DISCOVERED','FAILED']){
  assert.equal(matches({status},{status:'__form_found__'}),false,`${status} has no form evidence`);
 }
 const records=[

@@ -13,8 +13,8 @@
  }
  function formFound(s){
   const status=String(s.status||''),fields=s.form_map||{},meta=fields.__form__||{},roles=meta.roles||[];
-  // Manual-action records intentionally appear even without a confirmed form.
-  if(status.startsWith('FORM_FOUND_')||['FORM_FOUND','INQUIRY_FORM_FOUND','PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED'].includes(status))return true;
+  // Manual-action and verification records appear even without a confirmed form.
+  if(status.startsWith('FORM_FOUND_')||['FORM_FOUND','INQUIRY_FORM_FOUND','PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','MANUAL_ACTION_REQUIRED','HUMAN_VERIFICATION_REQUIRED'].includes(status))return true;
   return Number.isFinite(meta.score)||(roles.includes('message')&&!meta.unrelated_context)||!!fields.message;
  }
  function matches(s,f){
