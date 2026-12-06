@@ -543,7 +543,10 @@ class InquiryFormDetector:
                 "submit_button_selector":best.get("submit_button_selector",""), "submit_button_index":best.get("submit_button_index",-1),
                 "submit_supported":best.get("submit_supported",False), "roles":best.get("roles",[]),
                 "related_group":best.get("related_group",False), "unrelated_context":best.get("unrelated_context",False),
-                "verification_required":any(f.get("classification_source") == "human-verification-control" for f in best.get("fields", []))}
+                "verification_required":any(f.get("classification_source") == "human-verification-control" for f in best.get("fields", [])),
+                "verification_fields":[{"selector":f.get("selector", ""), "index":f.get("scope_index", f.get("index", 0)),
+                                        "label":(" ".join(f.get("labels") or []) or f.get("placeholder") or f.get("name") or f.get("id") or "Verification")[:160]}
+                                       for f in best.get("fields", []) if f.get("classification_source") == "human-verification-control"]}
         destination = meta["destination_url"]
         destination_safe = _safe_public_url(destination)
         destination_same_origin = _same_origin(destination, best["frame_url"])

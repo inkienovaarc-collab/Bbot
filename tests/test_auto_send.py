@@ -1,13 +1,14 @@
 """Controlled, mocked browser tests. These tests never contact a supplier."""
 import asyncio
+import copy
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app import db
-from app.engine import _PREPARED_SESSIONS, _guard_automatic_route, _wait_for_auto_campaign, automatic_submit_supplier
-from app.main import CampaignIn, create_campaign, authorize_auto_submit
+from app.engine import _PREPARED_SESSIONS, _guard_automatic_route, _wait_for_auto_campaign, automatic_submit_supplier, prepare_discovered_supplier, prepare_one, close_prepared_one, submit_one
+from app.main import app, lifespan, CampaignIn, create_campaign, authorize_auto_submit
 
 
 class AutomaticSendTests(unittest.TestCase):
@@ -41,6 +42,7 @@ class AutomaticSendTests(unittest.TestCase):
             async def fill(value, **kwargs): self.values[role] = value
             async def value(**kwargs): return self.values.get(role, '')
             loc.fill = AsyncMock(side_effect=fill); loc.input_value = AsyncMock(side_effect=value)
+            loc.evaluate = AsyncMock(return_value={'labels':[role], 'name':role})
             return loc
         self.email = field('email'); self.message = field('message')
         self.button = MagicMock()
@@ -186,7 +188,7 @@ class AutomaticSendTests(unittest.TestCase):
         fields['phone'] = {'selector':'#phone','index':0,'tag':'input','type':'tel','value':'old','required':False}
         db.update_supplier(self.sid, form_map=fields)
         phone = MagicMock(); phone.count = AsyncMock(return_value=1); phone.is_visible = AsyncMock(return_value=True)
-        phone.input_value = AsyncMock(return_value=''); phone.fill = AsyncMock()
+        phone.input_value = AsyncMock(return_value=''); phone.fill = AsyncMock(); phone.evaluate = AsyncMock(return_value={'labels':['Phone']})
         prior = self.form.locator.side_effect
         def locate(selector):
             if selector != '#phone': return prior(selector)
@@ -253,6 +255,211 @@ class AutomaticSendTests(unittest.TestCase):
         db.update_supplier(self.sid, form_map=fields)
         self.assertEqual(self.run_auto()['status'], 'SUBMITTED')
         self.button.click.assert_awaited_once()
+
+    def verification_mapping(self):
+        fields = db.get_supplier(self.sid)['form_map']
+        fields['email']['label'] = 'E-mail'; fields['message']['label'] = 'Message'
+        fields['__form__'].update(score=95, frame_url=self.frame.url, verification_required=True,
+                                  verification_fields=[{'selector':'#verify','index':0,'label':'Verify Code'}],
+                                  required_unmapped_fields=['Verify Code'])
+        db.update_supplier(self.sid, status='HUMAN_VERIFICATION_REQUIRED', form_map=fields)
+        detector=MagicMock(); detector.detect=AsyncMock(return_value={'status':'HUMAN_VERIFICATION_REQUIRED','fields':fields})
+        return fields, detector
+
+    def test_challenge_found_during_authorized_preparation_is_prepared_but_never_sent(self):
+        fields,detector=self.verification_mapping()
+        initial=copy.deepcopy(fields); initial['__form__']['verification_required']=False
+        db.update_supplier(self.sid,status='INQUIRY_FORM_FOUND',form_map=initial)
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=self.run_auto()
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.button.click.assert_not_awaited()
+        self.assertFalse(result.get('submission_timestamp'))
+        self.run_auto(); self.button.click.assert_not_awaited()
+
+    def test_verification_form_prepared_headlessly_without_touching_code_or_send(self):
+        fields, detector = self.verification_mapping()
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.assertEqual(self.values['email'],'buyer@example.org')
+        self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],self.values['message'])
+        self.assertFalse(result['form_map']['__form__']['review_session_open'])
+        self.assertIn('browser closed',result['stage'])
+        self.playwright.chromium.launch.assert_awaited_once_with(headless=True)
+        self.browser.close.assert_awaited_once(); self.button.click.assert_not_awaited()
+        self.assertNotIn(self.sid,_PREPARED_SESSIONS)
+        self.assertNotIn('#verify',[call.args[0] for call in self.form.locator.call_args_list])
+
+    def test_verification_headless_without_authorization_still_prepares(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0,submission_authorized=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.playwright.chromium.launch.assert_awaited_once_with(headless=True)
+        self.button.click.assert_not_awaited()
+
+    def test_verification_visible_with_authorization_stays_review_only(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        with self.assertRaisesRegex(ValueError,'must be prepared'): asyncio.run(submit_one(self.sid,automatic=True))
+        self.playwright.chromium.launch.assert_awaited_once_with(headless=False)
+        self.button.click.assert_not_awaited(); asyncio.run(close_prepared_one(self.sid))
+
+    def test_revoking_auto_permission_still_allows_preparation_without_send(self):
+        fields=db.get_supplier(self.sid)['form_map']; fields['__form__']['score']=95
+        db.update_supplier(self.sid,form_map=fields)
+        async def revoke(sid):
+            with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0 WHERE id='c1'")
+            return db.get_supplier(sid)
+        with patch('app.engine.automatic_submit_supplier',side_effect=revoke):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.button.click.assert_not_awaited()
+
+    def test_field_changed_into_verification_control_is_never_touched(self):
+        _,detector=self.verification_mapping()
+        self.message.evaluate=AsyncMock(return_value={'labels':['Verify Code'],'name':'verify_code'})
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertIn('human verification field',result['error'])
+        self.message.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_unknown_field_identity_is_not_filled_or_cleared(self):
+        _,detector=self.verification_mapping()
+        self.email.evaluate=AsyncMock(side_effect=RuntimeError('rerender'))
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertIn('identity could not be verified',result['error'])
+        self.email.fill.assert_not_awaited(); self.message.fill.assert_not_awaited()
+        self.button.click.assert_not_awaited()
+
+    def test_negative_scoped_index_is_never_filled(self):
+        fields,detector=self.verification_mapping()
+        fields['message']['index']=-1
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertIn('no stable scoped index',result['error'])
+        self.message.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_restart_clears_stale_verification_window_flag(self):
+        fields,_=self.verification_mapping()
+        fields['__form__']['review_session_open']=True
+        db.update_supplier(self.sid,form_map=fields)
+        async def restart():
+            async with lifespan(app):
+                saved=db.get_supplier(self.sid)
+                self.assertEqual(saved['status'],'HUMAN_VERIFICATION_REQUIRED')
+                self.assertFalse(saved['form_map']['__form__']['review_session_open'])
+                self.assertIn('session lost',saved['stage'])
+        asyncio.run(restart())
+
+    def test_verification_form_visible_session_is_review_only_and_can_close(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0,submission_authorized=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        self.page.bring_to_front=AsyncMock()
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+            self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+            self.assertTrue(result['form_map']['__form__']['review_session_open'])
+            self.assertEqual(asyncio.run(prepare_one(self.sid))['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.page.bring_to_front.assert_awaited_once()
+        self.playwright.chromium.launch.assert_awaited_once_with(headless=False)
+        self.assertTrue(_PREPARED_SESSIONS[self.sid]['review_only'])
+        with self.assertRaises(PermissionError): asyncio.run(submit_one(self.sid))
+        closed=asyncio.run(close_prepared_one(self.sid))
+        self.assertEqual(closed['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertFalse(closed['form_map']['__form__']['review_session_open'])
+        self.button.click.assert_not_awaited(); self.browser.close.assert_awaited_once()
+
+    def test_verification_overlap_or_changed_form_never_gets_filled(self):
+        fields,detector=self.verification_mapping()
+        fields['__form__']['verification_fields'][0]['selector']='#message'
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertIn('overlaps',result['error'])
+        self.message.fill.assert_not_awaited(); self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_interstitial_without_verified_form_does_not_fill(self):
+        _,detector=self.verification_mapping()
+        detector.detect=AsyncMock(return_value={'status':'FORM_NOT_FOUND','fields':{}})
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertIn('nothing was filled',result['error'])
+        self.message.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_unverified_required_email_left_blank_but_message_prepared(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET email_verified=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.email.fill.assert_not_awaited(); self.button.click.assert_not_awaited()
+        self.assertEqual(result['form_map']['__form__']['prepared_values']['email'],'')
+        self.assertIn('Required fields remain unresolved',result['error'])
+
+    def test_no_authorization_still_prepares_headlessly_without_sending(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0,submission_authorized=0 WHERE id='c1'")
+        fields=db.get_supplier(self.sid)['form_map']; fields['__form__']['score']=95
+        db.update_supplier(self.sid,form_map=fields)
+        result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'  Exact inquiry.\nSecond line.  ')
+        self.assertIn('browser closed',result['stage']); self.button.click.assert_not_awaited()
+        self.browser.close.assert_awaited_once()
+
+    def test_verification_problem_does_not_stop_next_supplier(self):
+        fields,detector=self.verification_mapping()
+        detector.detect=AsyncMock(return_value={'status':'FORM_NOT_FOUND','fields':{}})
+        with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0,submission_authorized=0 WHERE id='c1'")
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            first=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(first['status'],'HUMAN_VERIFICATION_REQUIRED')
+        self.assertEqual(db.campaign('c1')['state'],'RUNNING')
+        with db.connect() as c:
+            c.execute("INSERT INTO suppliers(campaign_id,name,profile_url,status,website_url,inquiry_form_url,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",
+                      ('c1','Next','https://next.example/profile','INQUIRY_FORM_FOUND','https://vendor.example','https://vendor.example/contact',db.now(),db.now()))
+            next_id=c.execute("SELECT MAX(id) FROM suppliers").fetchone()[0]
+        new_fields={k:v for k,v in fields.items() if k!='__form__'}
+        new_fields['__form__']={**fields['__form__'],'verification_required':False,'verification_fields':[],'required_unmapped_fields':[]}
+        db.update_supplier(next_id,form_map=new_fields)
+        second=asyncio.run(prepare_discovered_supplier(next_id))
+        self.assertEqual(second['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertEqual(self.values['message'],'  Exact inquiry.\nSecond line.  ')
+        self.assertEqual(db.campaign('c1')['state'],'RUNNING')
+        self.button.click.assert_not_awaited()
+
+    def test_stopped_campaign_does_not_start_background_preparation(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='STOPPED',auto_submit_authorized=0 WHERE id='c1'")
+        fields=db.get_supplier(self.sid)['form_map']; fields['__form__']['score']=95
+        db.update_supplier(self.sid,form_map=fields)
+        self.assertEqual(asyncio.run(prepare_discovered_supplier(self.sid))['status'],'INQUIRY_FORM_FOUND')
+        self.playwright.chromium.launch.assert_not_awaited(); self.button.click.assert_not_awaited()
+
+    def test_no_authorization_prepares_in_visible_browser_for_review(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0,submission_authorized=0 WHERE id='c1'")
+        fields=db.get_supplier(self.sid)['form_map']; fields['__form__']['score']=95
+        db.update_supplier(self.sid,form_map=fields)
+        result=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(result['status'],'PREPARED_FOR_REVIEW')
+        self.playwright.chromium.launch.assert_awaited_once_with(headless=False)
+        self.button.click.assert_not_awaited()
+        with self.assertRaises(PermissionError): asyncio.run(submit_one(self.sid))
+        asyncio.run(close_prepared_one(self.sid))
 
     def test_unsafe_destination_never_clicks(self):
         supplier = db.get_supplier(self.sid); fields = supplier['form_map']; fields['__form__']['destination_safe_public_http'] = False

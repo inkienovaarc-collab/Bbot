@@ -60,7 +60,7 @@ Offline mocked-browser tests cover optional unverified email, clearing partial o
 
 ## Verification page evidence
 
-Offline tests exercise read-only detection on a visible contact form with a verification field, an opaque challenge with no form, detector failure, and a challenge on the supplier homepage. The verification status remains protected and never triggers a send. The Form found filter includes verification records even when a challenge appeared before a form was confirmed. Existing records with no stored mapping are not silently rescanned.
+Offline tests exercise detection and safe preparation of a visible contact form with a verification field, an opaque challenge with no form, detector failure, and a challenge on the supplier homepage. Both visible and headless settings are tested, as well as preparation without send authorization, dynamic field changes, and continued processing after one supplier needs verification. Bbot does not fill the verification field or click Send for verification-required forms. The verification status remains protected and never triggers an automatic send. The Form found filter includes verification records even when a challenge appeared before a form was confirmed. Existing records with no stored mapping are not silently rescanned.
 
 ## Supplier review contact display
 

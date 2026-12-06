@@ -23,8 +23,11 @@ class VerificationEvidenceTests(unittest.TestCase):
                          ('c1','Supplier','https://vendor.en.made-in-china.com/','DISCOVERED',db.now(),db.now()))
             self.sid=conn.execute('SELECT id FROM suppliers').fetchone()[0]
         self.campaign=db.campaign('c1')
+        self.prepare_patch=patch('app.engine.prepare_discovered_supplier',new_callable=AsyncMock)
+        self.prepare_mock=self.prepare_patch.start()
 
     def tearDown(self):
+        self.prepare_patch.stop()
         db.DB_PATH=self.old_path; self.tmp.cleanup()
 
     def page_with_verification_form(self):
@@ -57,6 +60,7 @@ class VerificationEvidenceTests(unittest.TestCase):
         self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED')
         fields=result['fields']; meta=fields['__form__']
         self.assertTrue(meta['verification_required'])
+        self.assertEqual(meta['verification_fields'][0]['label'], '* Verify Code')
         self.assertEqual(set(fields) & {'name','email','message','phone'}, {'name','email','message','phone'})
         self.assertTrue(fields['name']['required']); self.assertTrue(fields['email']['required'])
         self.assertTrue(fields['message']['required']); self.assertFalse(fields['phone']['required'])
@@ -82,6 +86,7 @@ class VerificationEvidenceTests(unittest.TestCase):
         self.assertTrue(saved['form_map']['__form__']['verification_required'])
         self.assertEqual(saved['supplier_emails'][0]['email'],'sales@vendor.example')
         self.assertFalse(saved.get('submission_timestamp')); submit.assert_not_awaited()
+        self.prepare_mock.assert_awaited_once_with(self.sid)
 
     def test_challenge_without_form_is_not_fabricated(self):
         url='https://vendor.example/contact'; page=_FakePage(url,_FakeFrame(url,[empty_snapshot(url)]))

@@ -43,6 +43,16 @@ const emptyRow=sandbox.supplierRow(empty,{submission_authorized:false});
 const emptyCell=Array.from(emptyRow.matchAll(/<td>([\s\S]*?)<\/td>/g),m=>m[1])[1];
 assert(emptyCell.includes('No eligible supplier email')); assert(!emptyCell.includes('person@yahoo.com'));
 assert.deepEqual(Array.from(sandbox.supplierReviewEmails({contact_email:'test@company-yahoo.com',supplier_emails:[{email:'x@qq.com.example'}]})),['test@company-yahoo.com','x@qq.com.example']);
+const verification={...s,form_map:{__form__:{review_session_open:true,verification_required:true,
+  prepared_at:'2026-12-01',prepared_values:{message:'Exact',email:''}}}};
+const verificationRow=sandbox.supplierRow(verification,{submission_authorized:true,show_browser:true});
+assert(verificationRow.includes('Bring review browser forward'));
+assert(verificationRow.includes('Close review browser'));
+assert(verificationRow.includes('Verified filled fields: message'));
+assert(!verificationRow.includes('Approve and send'));
+const closedVerification=sandbox.supplierRow({...verification,form_map:{__form__:{destination_safe_public_http:true,verification_required:true}}},{submission_authorized:true,show_browser:true});
+assert(closedVerification.includes('Prepare in visible browser'));
+assert(!closedVerification.includes('Approve and send'));
 sandbox.renderDetailShell({id:'c1'});
 const shell=elements['#detailView'].innerHTML;
 assert.equal((shell.match(/<th>/g)||[]).length,7);

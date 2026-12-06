@@ -965,6 +965,7 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
     if not _safe_public_url(website): raise RuntimeError("Website link did not resolve to a safe public HTTP(S) website")
     if await _challenge(website_page):
         await _record_website_challenge(website_page, c, sid, website, contact_url, on_contact_page=False)
+        await prepare_discovered_supplier(sid)
         return
     duplicate = next((other for other in db.suppliers(campaign_id) if other["id"] != sid and other["website_url"] and _host(other["website_url"]) == _host(website) and (other.get("submission_timestamp") or other["status"] in ("INQUIRY_FORM_FOUND", "PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED", "READY_FOR_SUBMISSION", "SUBMISSION_UNCONFIRMED", "SUBMITTED"))), None)
     if duplicate:
@@ -996,6 +997,7 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
         return
     if await _challenge(form_page):
         await _record_website_challenge(form_page, c, sid, website, contact_url, on_contact_page=True)
+        await prepare_discovered_supplier(sid)
         return
     form_emails = await _emails_from_page(form_page, (c.get("reply_email", ""),))
     supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), form_emails)
@@ -1007,7 +1009,7 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
     detection_status = detection["status"]
     if detection_status == "HUMAN_VERIFICATION_REQUIRED" or await _challenge(form_page):
         # A challenge can appear while the detector waits for a dynamic form.
-        # Keep the already-inspected mapping, but never prepare or send it.
+        # Keep the mapping; preparation may fill safe fields but must never send.
         form_map.setdefault("__form__", {})["verification_required"] = True
         detection_status = "HUMAN_VERIFICATION_REQUIRED"
     diag = detection.get("diagnostics", {})
@@ -1033,8 +1035,8 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
            "FORM", level, sid)
     if candidate:
         await _save_screenshot(form_page, f"data/{campaign_id}-supplier-{sid}-inquiry-form.png", campaign_id, "FORM", sid)
-    if detection_status == "INQUIRY_FORM_FOUND" and db.campaign(campaign_id).get("auto_submit_authorized"):
-        await automatic_submit_supplier(sid)
+    if candidate:
+        await prepare_discovered_supplier(sid)
 
 
 async def _run_website_search_fallback(context, campaign_id: str, supplier_ids: list[int]):
@@ -1316,6 +1318,13 @@ async def _close_prepared_session(supplier_id: int):
     except Exception: pass
     try: await session["playwright"].stop()
     except Exception: pass
+    supplier = db.get_supplier(supplier_id)
+    if supplier and supplier.get("status") == "HUMAN_VERIFICATION_REQUIRED":
+        fields = supplier.get("form_map") or {}
+        meta = fields.get("__form__") or {}
+        if meta.get("review_session_open"):
+            meta["review_session_open"] = False
+            db.update_supplier(supplier_id, form_map=fields, stage="Review browser closed; manual actions on the site are not tracked")
 
 
 async def close_all_prepared_sessions():
@@ -1352,26 +1361,34 @@ async def close_prepared_one(supplier_id: int):
     async with lock:
         supplier = db.get_supplier(supplier_id)
         if not supplier: raise ValueError("Supplier record not found")
-        if supplier["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+        if supplier["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "HUMAN_VERIFICATION_REQUIRED") or supplier_id not in _PREPARED_SESSIONS:
             raise ValueError("Supplier does not have an open review session")
         meta = (supplier.get("form_map") or {}).get("__form__", {})
         restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
         await _close_prepared_session(supplier_id)
-        db.update_supplier(supplier_id, status=restored, stage="Review browser closed by user; no inquiry was sent", error=supplier.get("error") or "")
-        db.log(supplier["campaign_id"], "User closed the prepared review browser; no inquiry was sent.", "PREPARE", supplier_id=supplier_id)
+        meta["review_session_open"] = False
+        close_stage = "Review browser closed; manual actions on the site are not tracked"
+        db.update_supplier(supplier_id, form_map=supplier.get("form_map") or {}, status=restored, stage=close_stage, error=supplier.get("error") or "")
+        db.log(supplier["campaign_id"], "User closed the review browser. Manual site actions are not tracked by Bbot.", "PREPARE", supplier_id=supplier_id)
         return db.get_supplier(supplier_id)
 
 
-async def prepare_one(supplier_id: int, *, automatic: bool = False):
-    """Prepare verified values for a manual review or authorized automatic send."""
+
+async def _preparation_can_continue(campaign_id: str) -> bool:
+    if not await _discovery_can_continue(campaign_id): return False
+    current = db.campaign(campaign_id)
+    return bool(current and current.get("state") == "RUNNING")
+
+async def prepare_one(supplier_id: int, *, automatic: bool = False, background: bool = False):
+    """Prepare campaign values for review or an authorized automatic send."""
     async with _prepared_lock(supplier_id):
-        return await _prepare_one_locked(supplier_id, automatic=automatic)
+        return await _prepare_one_locked(supplier_id, automatic=automatic, background=background)
 
 
-async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
+async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, background: bool = False):
     s = db.get_supplier(supplier_id)
     if not s: raise ValueError("Supplier record not found")
-    if s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+    if s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "HUMAN_VERIFICATION_REQUIRED") and supplier_id in _PREPARED_SESSIONS:
         session = _PREPARED_SESSIONS.get(supplier_id)
         if await _bring_prepared_session_to_front(supplier_id): return s
         if session: await _close_prepared_session(supplier_id)
@@ -1379,17 +1396,28 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
         db.update_supplier(supplier_id, status=restored, stage="Review browser session ended; prepare again if eligible")
         s = db.get_supplier(supplier_id)
-    if s["status"] not in ("INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "MANUAL_ACTION_REQUIRED"):
+    elif s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW"):
+        meta = (s.get("form_map") or {}).get("__form__", {})
+        restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        db.update_supplier(supplier_id, status=restored, stage="Review browser session ended; prepare again if eligible")
+        s = db.get_supplier(supplier_id)
+    if s.get("submission_timestamp"):
+        raise ValueError("An attempted inquiry cannot be prepared automatically or retried")
+    if s["status"] not in ("INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED"):
         raise ValueError(f"Supplier form is not eligible for preparation (status: {s['status']})")
     c = db.campaign(s["campaign_id"])
     if not c: raise ValueError("Campaign not found")
     if automatic:
         if not c.get("auto_submit_authorized") or not c.get("submission_authorized") or c.get("state") != "RUNNING":
             raise PermissionError("Automatic sending is not authorized for an active campaign")
+    elif background:
+        if c.get("state") != "RUNNING": raise ValueError("Campaign is not running; no background preparation started")
     elif not c.get("show_browser"):
         raise ValueError("Visible browser mode must be enabled in the campaign before preparing supplier contact details")
     fields = _refresh_saved_form_values(s["form_map"] or {}, c)
     meta = fields.get("__form__", {})
+    if background and (meta.get("score", 0) < 80 or not fields.get("message", {}).get("selector") or not meta.get("form_selector")):
+        raise ValueError("A high-confidence scoped inquiry message field is required for automatic preparation")
     if not meta.get("destination_safe_public_http"):
         raise ValueError("The form destination is not a public HTTP(S) URL; preparation is blocked")
     if not s.get("inquiry_form_url") or not _safe_public_url(s["inquiry_form_url"]):
@@ -1398,22 +1426,44 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         return db.get_supplier(supplier_id)
     if supplier_id in _PREPARED_SESSIONS:
         await _close_prepared_session(supplier_id)
-    db.update_supplier(supplier_id, stage="Opening visible supplier form for preparation", error="")
+    db.update_supplier(supplier_id, stage="Opening supplier form for preparation", error="")
     pw = browser = page = None
+    challenge_seen = s["status"] == "HUMAN_VERIFICATION_REQUIRED" or bool(meta.get("verification_required"))
     try:
         pw = await async_playwright().start()
-        browser = await pw.chromium.launch(headless=not c.get("show_browser", False) if automatic else False)
+        browser = await pw.chromium.launch(headless=not c.get("show_browser", False) if (automatic or background) else False)
         context = await browser.new_context(service_workers="block")
         await context.route_web_socket("**/*", _block_websocket)
-        if automatic:
+        if automatic or background:
             async def restrict_auto_route(route): await _guard_automatic_route(route, s["inquiry_form_url"])
             await context.route("**/*", restrict_auto_route)
         else:
             await context.route("**/*", _guard_route)
         page = await context.new_page()
         await _safe_goto(page, s["inquiry_form_url"])
-        if await _challenge(page):
-            raise RuntimeError("Human verification is required; preparation stopped without bypassing it")
+        challenge_seen = bool(await _challenge(page) or s["status"] == "HUMAN_VERIFICATION_REQUIRED" or meta.get("verification_required"))
+        if challenge_seen:
+            # Never type into an interstitial or a possibly stale mapping. Only a
+            # freshly reidentified high-confidence form with a distinct visible
+            # verification input may be prepared, without touching that input.
+            latest = await InquiryFormDetector().detect(page, c)
+            fresh = latest.get("fields") or {}
+            fresh_meta = fresh.get("__form__") or {}
+            previous_roles = {role for role in fields if not role.startswith("__")}
+            new_roles = {role for role in fresh if not role.startswith("__")}
+            same_labels = all((fields[r].get("label") or "").strip().casefold() == (fresh[r].get("label") or "").strip().casefold() for r in previous_roles & new_roles)
+            if (fresh_meta.get("score", 0) < 80 or not fresh_meta.get("form_selector") or not fresh_meta.get("verification_fields")
+                    or "message" not in new_roles or previous_roles != new_roles or not same_labels
+                    or fresh_meta.get("frame_url") != (meta.get("frame_url") or page.url)
+                    or (fresh_meta.get("frame_name") or "") != (meta.get("frame_name") or "")
+                    or fresh_meta.get("destination_url") != meta.get("destination_url")):
+                raise RuntimeError("Human verification blocks safe form re-identification; nothing was filled")
+            verification_controls = {(f.get("selector"), int(f.get("index", 0))) for f in fresh_meta["verification_fields"]}
+            if any((f.get("selector"), int(f.get("index", 0))) in verification_controls for r,f in fresh.items() if not r.startswith("__")):
+                raise RuntimeError("A verification control overlaps a mapped field; nothing was filled")
+            fields = _refresh_saved_form_values(fresh, c)
+            meta = fields["__form__"]
+            meta["verification_required"] = True
         expected_url = meta.get("frame_url") or page.url
         frame_name = meta.get("frame_name") or ""
         frame = next((candidate for candidate in page.frames if candidate.url == expected_url and (not frame_name or candidate.name == frame_name)), None)
@@ -1454,6 +1504,8 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
             if not await form.count() or not await form.is_visible():
                 raise RuntimeError("The re-identified inquiry form is not visible")
         if _host(page.url) != _host(s["website_url"]): raise RuntimeError("Supplier page redirected to a different host; preparation stopped")
+        if (automatic or background) and not await _preparation_can_continue(c["id"]):
+            raise RuntimeError("Campaign stopped before preparation; no Send click was made")
         live_action = await form.get_attribute("action") or frame.url
         live_destination = urljoin(frame.url, live_action)
         saved_destination = meta.get("destination_url") or ""
@@ -1464,14 +1516,40 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         prepared_values = {}
         errors = []
         blanks = []
+        # Preserve partial progress even if the page disappears mid-fill.
+        meta["prepared_values"] = prepared_values
+        meta["prepared_at"] = db.now()
+        meta["preparation_errors"] = errors
         for role, info in fields.items():
             if role.startswith("__") or not info.get("selector"): continue
+            if (automatic or background) and not await _preparation_can_continue(c["id"]):
+                errors.append("Campaign stopped during preparation; remaining fields were not filled")
+                break
             value = info.get("value", "")
-            locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
+            index = int(info.get("index", 0))
+            if index < 0:
+                errors.append(f"{role}: mapped control has no stable scoped index; it was not touched")
+                break
+            locator = form.locator(info["selector"]).nth(index)
             required = bool(info.get("required")) or role == "message"
             is_select = info.get("tag") == "select" or info.get("type") in ("select", "select-one")
             try:
                 exists = bool(await locator.count())
+                if exists:
+                    # DOM re-renders can shift generic selector indexes after the
+                    # scan. Never type into a newly substituted verification input.
+                    try:
+                        identity = await locator.evaluate("""e => ({labels:[...(e.labels || [])].map(l => (l.innerText || l.textContent || '').trim()),
+                            placeholder:e.getAttribute('placeholder') || '', aria_label:e.getAttribute('aria-label') || '',
+                            name:e.getAttribute('name') || '', id:e.id || '', title:e.getAttribute('title') || ''})""")
+                        if not isinstance(identity, dict): raise RuntimeError("No field identity returned")
+                    except Exception:
+                        errors.append(f"{role}: mapped control identity could not be verified; it was not touched")
+                        break
+                    if _is_verification_field(identity):
+                        challenge_seen = True
+                        errors.append(f"{role}: mapped control changed into a human verification field; it was not touched")
+                        break
                 if not exists:
                     if required: raise RuntimeError("mapped control is no longer present")
                     info["value"] = ""
@@ -1530,14 +1608,42 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         meta["optional_blanks"] = blanks
         # Give dependent controls and client-side validation a chance to update.
         await page.wait_for_timeout(500)
-        if await _challenge(page): raise RuntimeError("Human verification appeared during preparation; stopped for a person")
-        if errors: raise RuntimeError("Some confidently mapped fields could not be verified: " + "; ".join(errors[:8]))
+        if await _challenge(page): challenge_seen = True
+        meta["prepared_values"] = prepared_values
+        meta["prepared_at"] = db.now()
+        if challenge_seen:
+            meta["verification_required"] = True
+        if errors and not (background or challenge_seen): raise RuntimeError("Some confidently mapped fields could not be verified: " + "; ".join(errors[:8]))
+        # Verification, incomplete mappings, or a headless no-send run are
+        # review-only. Record what was actually filled separately from drafts.
+        incomplete = bool(errors or meta.get("missing_fields") or meta.get("required_unmapped_fields") or meta.get("validation_errors") or s["status"] not in ("INQUIRY_FORM_FOUND", "MANUAL_ACTION_REQUIRED"))
+        if challenge_seen or (background and (incomplete or not c.get("show_browser"))):
+            visible = bool(c.get("show_browser"))
+            meta["preparation_errors"] = errors
+            meta["review_session_open"] = visible
+            meta["review_restore_status"] = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen else s["status"]
+            review_status = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen else "PREPARATION_NEEDS_REVIEW" if visible else "MANUAL_ACTION_REQUIRED"
+            reason = ("Human verification required; Bbot did not fill the verification field or click Send." if challenge_seen else
+                      "Form requires review; Bbot did not click Send.")
+            if errors: reason += " " + "; ".join(errors[:8])
+            if meta.get("missing_fields") or meta.get("required_unmapped_fields"):
+                reason += " Required fields remain unresolved."
+            if visible:
+                _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,
+                                                   "campaign_id":c["id"],"review_only":True}
+                stage = ("Preparation needs attention" if errors else "Prepared for human review") + "; visible browser remains open; Bbot did not click Send"
+            else:
+                await browser.close(); await pw.stop()
+                stage = ("Preparation needs attention" if errors else "Prepared headlessly") + "; browser closed; human review needed; Bbot did not click Send"
+            db.update_supplier(supplier_id, form_map=fields, status=review_status, stage=stage, error=reason[:600])
+            db.log(c["id"], f"{stage}. {reason}", "PREPARE", "WARNING", supplier_id)
+            return db.get_supplier(supplier_id)
         _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
                                            "form":form,"meta":meta,"fields":fields,"prepared_values":prepared_values,
                                            "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"baseline_text":(await page.locator("body").inner_text(timeout=3000)).lower()}
         prepared_status = "PREPARED_FOR_REVIEW"
-        meta.pop("review_restore_status", None)
-        meta["detected_status"] = "INQUIRY_FORM_FOUND" if s["status"] == "MANUAL_ACTION_REQUIRED" else s["status"]
+        prior_status = meta.pop("review_restore_status", None)
+        meta["detected_status"] = (prior_status or "FORM_FOUND_NEEDS_REVIEW") if s["status"] == "MANUAL_ACTION_REQUIRED" else s["status"]
         # The detector may have observed a button disabled before filling.
         if meta.get("submit_button_selector") and int(meta.get("submit_button_index", -1)) >= 0:
             button = form.locator(meta["submit_button_selector"]).nth(int(meta["submit_button_index"]))
@@ -1549,13 +1655,16 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         db.log(c["id"], "Campaign-specific values filled; no Send control has been clicked." if automatic else "Campaign-specific contact and inquiry values were filled in the visible supplier form. The browser remains open for review; no Send control was clicked.", "PREPARE", supplier_id=supplier_id)
         return db.get_supplier(supplier_id)
     except Exception as exc:
-        status = "HUMAN_VERIFICATION_REQUIRED" if "verification" in str(exc).lower() else s["status"]
+        status = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen or "verification" in str(exc).lower() else s["status"]
+        if challenge_seen and "verification" not in str(exc).lower():
+            exc = RuntimeError(f"Human verification is present; form could not be safely prepared: {exc}")
         review_session = {"playwright":pw,"browser":browser,"context":locals().get("context"),"page":page,"campaign_id":c["id"],"review_only":True}
-        if not automatic and _prepared_session_is_open(review_session):
-            # Keep the window available for inspection, but never allow this incomplete session to submit.
+        if (not automatic and (not background or c.get("show_browser")) or automatic and c.get("show_browser") and challenge_seen) and _prepared_session_is_open(review_session):
+            # Keep a visible window for inspection, but never allow this session to submit.
             meta["review_restore_status"] = status
+            meta["review_session_open"] = True
             _PREPARED_SESSIONS[supplier_id] = review_session
-            db.update_supplier(supplier_id, form_map=fields, status="PREPARATION_NEEDS_REVIEW", error=str(exc)[:600], stage="Preparation stopped; browser remains open for inspection, sending blocked")
+            db.update_supplier(supplier_id, form_map=fields, status="HUMAN_VERIFICATION_REQUIRED" if status == "HUMAN_VERIFICATION_REQUIRED" and (automatic or background) else "PREPARATION_NEEDS_REVIEW", error=str(exc)[:600], stage="Preparation stopped; browser remains open for inspection, sending blocked")
             db.log(c["id"], f"Form preparation stopped; browser left open for inspection and sending blocked: {exc}", "PREPARE", "WARNING", supplier_id)
             return db.get_supplier(supplier_id)
         _PREPARED_SESSIONS.pop(supplier_id, None)
@@ -1770,6 +1879,8 @@ async def automatic_submit_supplier(supplier_id: int):
     if not await _wait_for_auto_campaign(campaign_id): return supplier
     try:
         prepared = await prepare_one(supplier_id, automatic=True)
+        if prepared["status"] in ("HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW"):
+            return prepared  # No Send click: verification/review is for a person.
         if prepared["status"] != "PREPARED_FOR_REVIEW":
             raise RuntimeError("The form could not be prepared for automatic submission")
         if not await _wait_for_auto_campaign(campaign_id):
@@ -1784,4 +1895,37 @@ async def automatic_submit_supplier(supplier_id: int):
             status = "HUMAN_VERIFICATION_REQUIRED" if current["status"] == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
             db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Automatic preparation stopped; manual attention required")
             db.log(campaign_id, f"Automatic preparation stopped before sending; manual attention required: {exc}", "AUTO_SEND", "WARNING", supplier_id)
+        return db.get_supplier(supplier_id)
+
+
+async def prepare_discovered_supplier(supplier_id: int):
+    """Prepare a newly detected safe form, irrespective of browser/send settings."""
+    supplier = db.get_supplier(supplier_id)
+    if not supplier or supplier.get("submission_timestamp"): return supplier
+    campaign_id = supplier["campaign_id"]
+    if not await _preparation_can_continue(campaign_id): return supplier
+    campaign = db.campaign(campaign_id)
+    meta = (supplier.get("form_map") or {}).get("__form__", {})
+    if (meta.get("score", 0) < 80 or not meta.get("form_selector") or
+            not (supplier.get("form_map") or {}).get("message", {}).get("selector")):
+        if supplier["status"] == "HUMAN_VERIFICATION_REQUIRED":
+            db.update_supplier(supplier_id, stage="Verification blocks form preparation or no high-confidence inquiry form was found")
+        return db.get_supplier(supplier_id)
+    if supplier["status"] == "INQUIRY_FORM_FOUND" and campaign.get("auto_submit_authorized") and campaign.get("submission_authorized"):
+        result = await automatic_submit_supplier(supplier_id)
+        campaign = db.campaign(campaign_id)
+        if not (result and result.get("status") == "INQUIRY_FORM_FOUND" and not result.get("submission_timestamp") and
+                campaign and campaign.get("state") == "RUNNING" and
+                not (campaign.get("auto_submit_authorized") and campaign.get("submission_authorized"))):
+            return result
+        # Authorization may be revoked while waiting to send. Preparation itself
+        # is still requested, but must now follow the no-send review path.
+    try:
+        return await prepare_one(supplier_id, background=True)
+    except Exception as exc:
+        current = db.get_supplier(supplier_id)
+        if current and not current.get("submission_timestamp"):
+            status = "HUMAN_VERIFICATION_REQUIRED" if current["status"] == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
+            db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Form could not be safely prepared; manual attention required")
+            db.log(campaign_id, f"Form preparation stopped before any send; manual attention required: {exc}", "PREPARE", "WARNING", supplier_id)
         return db.get_supplier(supplier_id)
