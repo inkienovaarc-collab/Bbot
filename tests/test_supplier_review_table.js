@@ -58,6 +58,15 @@ const shell=elements['#detailView'].innerHTML;
 assert.equal((shell.match(/<th>/g)||[]).length,7);
 assert(!shell.includes('<th>Made-in-China supplier Contact Us page</th>'));
 assert(shell.includes('colspan="7"'));
+assert(shell.includes('id="metricAttempts"')&&shell.includes('Send attempts · observed clicks'));
+const attempted=sandbox.supplierRow({...verification,status:'SUBMISSION_UNCONFIRMED',send_attempts:[
+ {actor:'manual',click_state:'observed',outcome:'unconfirmed',timestamp:'2026-12-01T00:00:00Z'},
+ {actor:'bbot',click_state:'uncertain',outcome:'unconfirmed',timestamp:'2026-12-01T00:01:00Z'}],
+ form_map:{__form__:{review_session_open:true,manual_tracking:'active'}}},{submission_authorized:true,show_browser:true});
+assert(attempted.includes('Manual · click observed')&&attempted.includes('Bbot · click uncertain'));
+assert(attempted.includes('Manual Send-click observation active'));
+assert(attempted.includes('Close review browser')&&!attempted.includes('Approve and send'));
+assert(sandbox.supplierRow({...verification,form_map:{__form__:{review_session_open:true,manual_tracking:'unavailable'}}},{show_browser:true}).includes('observation unavailable'));
 assert(shell.includes('Email found (any provider)'));
 const copied=sandbox.supplierReviewText({name:'Campaign',product:'Tyre',id:'c1',suppliers:[s]});
 assert(copied.includes('Private Road')&&copied.includes('test@gmail.com')&&copied.includes(s.contact_page_url),'copied review remains unchanged');

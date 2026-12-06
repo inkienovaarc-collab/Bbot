@@ -5,6 +5,7 @@ import ipaddress
 import json
 import re
 import socket
+import uuid
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from pathlib import Path
 
@@ -1311,20 +1312,154 @@ def campaign_has_review_activity(campaign_id: str, supplier_ids: list[int]) -> b
             any(_PREPARED_LOCKS.get(sid) and _PREPARED_LOCKS[sid].locked() for sid in supplier_ids))
 
 
+
+_MANUAL_CLICK_OBSERVER = r"""(root, config) => {
+    // Observe only trusted clicks on the detector's scoped Send/Submit control.
+    // No input value, verification code, or page text is sent through the binding.
+    const target = () => root.querySelectorAll(config.selector)[config.index];
+    if (!target()) return false;
+    root.addEventListener('click', event => {
+        if (!event.isTrusted || !event.composedPath().includes(target())) return;
+        let baseline = null;
+        try {
+            const text = window.top.document.body.innerText.toLowerCase();
+            baseline = config.markers.filter(marker => text.includes(marker));
+        } catch (_) {}
+        try { Promise.resolve(window[config.binding]({kind:'click', url:location.href, baseline})).catch(() => {}); } catch (_) {}
+    }, true);
+    return true;
+}"""
+
+
+async def _confirm_manual_attempt(supplier_id: int, attempt_id: int, session: dict):
+    """Look briefly for a new visible success response; never submit or retry."""
+    page = session["page"]
+    markers = ("your inquiry has been successfully submitted", "your message has been successfully submitted",
+               "inquiry has been sent", "message has been sent", "thank you for your inquiry", "thank you for your message")
+    for delay in (1500, 3500, 5000):
+        try:
+            await page.wait_for_timeout(delay)
+            with db.connect() as conn:
+                if conn.execute("SELECT 1 FROM send_attempts WHERE supplier_id=? AND id>?", (supplier_id, attempt_id)).fetchone(): return
+            text = (await page.locator("body").inner_text(timeout=3000)).lower()
+            baseline = session.get("baseline_text")
+            if baseline is None: return
+            marker = next((m for m in markers if m in text and m not in baseline), "")
+            if not marker: continue
+            try:
+                issues = await _live_form_issues(session["form"], session["fields"])
+                # A manually completed verification field is intentionally unmapped.
+                if any(not issue.startswith("Unmapped field has a value") for issue in issues): return
+            except Exception:
+                pass  # A successful navigation can remove the original form.
+            confirmation = f"New visible supplier-site confirmation after manual click: {marker}"
+            with db.connect() as conn:
+                updated = conn.execute("""UPDATE send_attempts SET outcome='confirmed',confirmation=? WHERE id=? AND supplier_id=?
+                                       AND NOT EXISTS (SELECT 1 FROM send_attempts newer WHERE newer.supplier_id=? AND newer.id>?)""", (confirmation, attempt_id, supplier_id, supplier_id, attempt_id))
+                if not updated.rowcount: return
+                conn.execute("""UPDATE suppliers SET status='SUBMITTED',submission_confirmation=?,stage='Supplier-site confirmation observed after manual click',updated_at=?
+                             WHERE id=? AND status='SUBMISSION_UNCONFIRMED' AND NOT EXISTS
+                             (SELECT 1 FROM send_attempts WHERE supplier_id=? AND id>?)""", (confirmation, db.now(), supplier_id, supplier_id, attempt_id))
+            session["baseline_text"] = text
+            supplier = db.get_supplier(supplier_id)
+            if supplier: db.log(supplier["campaign_id"], confirmation, "VERIFY", supplier_id=supplier_id)
+            return
+        except Exception:
+            # Closed browser, navigation, inaccessible page, or missing confirmation:
+            # keep the attempt unconfirmed and never retry it automatically.
+            return
+
+
+async def _install_manual_click_observer(supplier_id: int, session: dict) -> bool:
+    """Best-effort tracking in a prepared, visible, same-site form only."""
+    meta, context, page, frame, form = (session[k] for k in ("meta", "context", "page", "frame", "form"))
+    selector = meta.get("submit_button_selector") or ""
+    index = int(meta.get("submit_button_index", -1))
+    if not selector or index < 0: return False
+    binding = "__bbot_manual_" + uuid.uuid4().hex
+    state = {"active": True, "suppress": False, "manual_seen": False}
+    session["manual_monitor"] = state
+
+    async def observed(source, event):
+        if not isinstance(event, dict) or event.get("kind") != "click" or not state["active"] or state["suppress"]: return
+        if source.get("page") is not page or source.get("frame") is not frame: return
+        if _PREPARED_SESSIONS.get(supplier_id) is not session: return
+        supplier = db.get_supplier(supplier_id)
+        if not supplier or not _safe_public_url(event.get("url", "")) or not _same_supplier_site(event.get("url", ""), _host(supplier.get("website_url", ""))): return
+        # Also protect against an automatic click if persistence fails while the
+        # human's click is being reported.
+        repeated = state["manual_seen"]
+        state["manual_seen"] = True
+        with db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute("SELECT status,campaign_id FROM suppliers WHERE id=?", (supplier_id,)).fetchone()
+            if not current or current["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "HUMAN_VERIFICATION_REQUIRED", "SUBMISSION_UNCONFIRMED", "SUBMITTED"): return
+            attempt = conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'manual','observed','unconfirmed',?)", (current["campaign_id"], supplier_id, db.now())).lastrowid
+            conn.execute("""UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=CASE WHEN COALESCE(submission_timestamp,'')='' THEN ? ELSE submission_timestamp END,
+                          submission_confirmation='Manual Send click observed; result unconfirmed. Do not automatically retry.', error='',
+                          stage='Manual Send click observed; awaiting confirmation',updated_at=? WHERE id=?""", (db.now(), db.now(), supplier_id))
+        db.log(supplier["campaign_id"], "Manual Send click observed in prepared browser; outcome is unconfirmed until a new site confirmation is seen.", "SUBMIT", "WARNING", supplier_id)
+        # Later clicks can receive a delayed response from an earlier click.
+        # Never attribute that ambiguous response to a specific later attempt.
+        baseline = event.get("baseline")
+        if not repeated and isinstance(baseline, list) and all(isinstance(x, str) for x in baseline):
+            confirmation_session = dict(session, baseline_text=" ".join(baseline))
+            task = asyncio.create_task(_confirm_manual_attempt(supplier_id, attempt, confirmation_session))
+            tasks = session.setdefault("observation_tasks", set())
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+    try:
+        await context.expose_binding(binding, observed)
+        installed = await form.evaluate(_MANUAL_CLICK_OBSERVER, {"binding":binding,"selector":selector,"index":index,"markers":["your inquiry has been successfully submitted", "your message has been successfully submitted", "inquiry has been sent", "message has been sent", "thank you for your inquiry", "thank you for your message"]})
+        if installed is not True:
+            state["active"] = False
+            return False
+        return True
+    except Exception:
+        state["active"] = False
+        return False
+
+
+async def _enable_review_tracking(supplier_id: int, session: dict):
+    """Record explicitly whether observation is available; never claim completeness."""
+    if "baseline_text" not in session:
+        try:
+            session["baseline_text"] = (await session["page"].locator("body").inner_text(timeout=3000)).lower()
+        except Exception:
+            # A missing baseline cannot safely prove that a confirmation is new.
+            session["baseline_text"] = None
+    installed = await _install_manual_click_observer(supplier_id, session)
+    fields = session["fields"]
+    fields["__form__"]["manual_tracking"] = "active" if installed else "unavailable"
+    db.update_supplier(supplier_id, form_map=fields)
+    if not installed:
+        db.log(session["campaign_id"], "Manual click tracking could not be attached to this form. Manual actions may not be counted; inspect the supplier site directly.", "PREPARE", "WARNING", supplier_id)
+
 async def _close_prepared_session(supplier_id: int):
     session = _PREPARED_SESSIONS.pop(supplier_id, None)
     if not session: return
+    if session.get("manual_monitor"): session["manual_monitor"]["active"] = False
+    for task in session.get("observation_tasks", ()): task.cancel()
     try: await session["browser"].close()
     except Exception: pass
     try: await session["playwright"].stop()
     except Exception: pass
     supplier = db.get_supplier(supplier_id)
-    if supplier and supplier.get("status") == "HUMAN_VERIFICATION_REQUIRED":
+    if supplier:
         fields = supplier.get("form_map") or {}
         meta = fields.get("__form__") or {}
         if meta.get("review_session_open"):
             meta["review_session_open"] = False
-            db.update_supplier(supplier_id, form_map=fields, stage="Review browser closed; manual actions on the site are not tracked")
+            # A person could have submitted through an unobservable control. Do
+            # not make an exposed review form eligible for automatic retry.
+            if supplier["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "INQUIRY_FORM_FOUND"):
+                original = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+                meta["review_restore_status"] = original
+                status = "HUMAN_VERIFICATION_REQUIRED" if original == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
+                db.update_supplier(supplier_id, form_map=fields, status=status, stage="Review browser closed; verify manual site actions before further outreach")
+            else:
+                db.update_supplier(supplier_id, form_map=fields)
 
 
 async def close_all_prepared_sessions():
@@ -1361,15 +1496,20 @@ async def close_prepared_one(supplier_id: int):
     async with lock:
         supplier = db.get_supplier(supplier_id)
         if not supplier: raise ValueError("Supplier record not found")
-        if supplier["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "HUMAN_VERIFICATION_REQUIRED") or supplier_id not in _PREPARED_SESSIONS:
+        if supplier["status"] not in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "HUMAN_VERIFICATION_REQUIRED", "SUBMISSION_UNCONFIRMED", "SUBMITTED") or supplier_id not in _PREPARED_SESSIONS:
             raise ValueError("Supplier does not have an open review session")
         meta = (supplier.get("form_map") or {}).get("__form__", {})
-        restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        previous = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
+        if supplier["status"] in ("SUBMISSION_UNCONFIRMED", "SUBMITTED", "HUMAN_VERIFICATION_REQUIRED"):
+            restored = supplier["status"]
+        else:
+            restored = "HUMAN_VERIFICATION_REQUIRED" if previous == "HUMAN_VERIFICATION_REQUIRED" else "MANUAL_ACTION_REQUIRED"
+            meta["review_restore_status"] = previous
         await _close_prepared_session(supplier_id)
         meta["review_session_open"] = False
-        close_stage = "Review browser closed; manual actions on the site are not tracked"
+        close_stage = "Review browser closed; manual actions may not be fully tracked"
         db.update_supplier(supplier_id, form_map=supplier.get("form_map") or {}, status=restored, stage=close_stage, error=supplier.get("error") or "")
-        db.log(supplier["campaign_id"], "User closed the review browser. Manual site actions are not tracked by Bbot.", "PREPARE", supplier_id=supplier_id)
+        db.log(supplier["campaign_id"], "User closed the review browser. Manual site actions may not be fully tracked by Bbot.", "PREPARE", supplier_id=supplier_id)
         return db.get_supplier(supplier_id)
 
 
@@ -1388,6 +1528,10 @@ async def prepare_one(supplier_id: int, *, automatic: bool = False, background: 
 async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, background: bool = False):
     s = db.get_supplier(supplier_id)
     if not s: raise ValueError("Supplier record not found")
+    if s["status"] in ("SUBMISSION_UNCONFIRMED", "SUBMITTED") and supplier_id in _PREPARED_SESSIONS:
+        if await _bring_prepared_session_to_front(supplier_id): return s
+        await _close_prepared_session(supplier_id)
+        raise ValueError("The attempted inquiry's browser is closed; it will not be retried")
     if s["status"] in ("PREPARED_FOR_REVIEW", "PREPARATION_NEEDS_REVIEW", "HUMAN_VERIFICATION_REQUIRED") and supplier_id in _PREPARED_SESSIONS:
         session = _PREPARED_SESSIONS.get(supplier_id)
         if await _bring_prepared_session_to_front(supplier_id): return s
@@ -1621,6 +1765,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             visible = bool(c.get("show_browser"))
             meta["preparation_errors"] = errors
             meta["review_session_open"] = visible
+            if visible: meta["manual_tracking"] = "pending"
             meta["review_restore_status"] = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen else s["status"]
             review_status = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen else "PREPARATION_NEEDS_REVIEW" if visible else "MANUAL_ACTION_REQUIRED"
             reason = ("Human verification required; Bbot did not fill the verification field or click Send." if challenge_seen else
@@ -1629,13 +1774,14 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             if meta.get("missing_fields") or meta.get("required_unmapped_fields"):
                 reason += " Required fields remain unresolved."
             if visible:
-                _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,
-                                                   "campaign_id":c["id"],"review_only":True}
+                _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,"form":form,
+                                                   "fields":fields,"meta":meta,"campaign_id":c["id"],"review_only":True}
                 stage = ("Preparation needs attention" if errors else "Prepared for human review") + "; visible browser remains open; Bbot did not click Send"
             else:
                 await browser.close(); await pw.stop()
                 stage = ("Preparation needs attention" if errors else "Prepared headlessly") + "; browser closed; human review needed; Bbot did not click Send"
             db.update_supplier(supplier_id, form_map=fields, status=review_status, stage=stage, error=reason[:600])
+            if visible: await _enable_review_tracking(supplier_id, _PREPARED_SESSIONS[supplier_id])
             db.log(c["id"], f"{stage}. {reason}", "PREPARE", "WARNING", supplier_id)
             return db.get_supplier(supplier_id)
         _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
@@ -1651,7 +1797,11 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         meta["prepared_at"] = db.now()
         meta["prepared_values"] = prepared_values
         stage = "Prepared for authorized automatic validation" if automatic else "Prepared in visible browser; stays open until you close it or approve sending"
+        if c.get("show_browser"):
+            meta["review_session_open"] = True
+            meta["manual_tracking"] = "pending"
         db.update_supplier(supplier_id, form_map=fields, status=prepared_status, stage=stage, error="")
+        if c.get("show_browser"): await _enable_review_tracking(supplier_id, _PREPARED_SESSIONS[supplier_id])
         db.log(c["id"], "Campaign-specific values filled; no Send control has been clicked." if automatic else "Campaign-specific contact and inquiry values were filled in the visible supplier form. The browser remains open for review; no Send control was clicked.", "PREPARE", supplier_id=supplier_id)
         return db.get_supplier(supplier_id)
     except Exception as exc:
@@ -1663,8 +1813,15 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             # Keep a visible window for inspection, but never allow this session to submit.
             meta["review_restore_status"] = status
             meta["review_session_open"] = True
+            candidate_form, candidate_frame = locals().get("form"), locals().get("frame")
+            if candidate_form is not None and candidate_frame is not None:
+                review_session.update(form=candidate_form, frame=candidate_frame, fields=fields, meta=meta)
+            else:
+                meta["manual_tracking"] = "unavailable"
             _PREPARED_SESSIONS[supplier_id] = review_session
             db.update_supplier(supplier_id, form_map=fields, status="HUMAN_VERIFICATION_REQUIRED" if status == "HUMAN_VERIFICATION_REQUIRED" and (automatic or background) else "PREPARATION_NEEDS_REVIEW", error=str(exc)[:600], stage="Preparation stopped; browser remains open for inspection, sending blocked")
+            if candidate_form is not None and candidate_frame is not None:
+                await _enable_review_tracking(supplier_id, review_session)
             db.log(c["id"], f"Form preparation stopped; browser left open for inspection and sending blocked: {exc}", "PREPARE", "WARNING", supplier_id)
             return db.get_supplier(supplier_id)
         _PREPARED_SESSIONS.pop(supplier_id, None)
@@ -1808,14 +1965,22 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                 if urlparse(button_destination)._replace(fragment="").geturl() != urlparse(meta.get("destination_url", ""))._replace(fragment="").geturl():
                     raise RuntimeError("The Send control destination changed after review")
             before_text = session["baseline_text"]
+            if session.get("manual_monitor", {}).get("manual_seen"):
+                raise RuntimeError("A manual Send click was observed; Bbot will not submit this inquiry")
+            if session.get("manual_monitor"): session["manual_monitor"]["suppress"] = True
             # Durably claim immediately before the irreversible click. A crash after this point
             # is conservatively unconfirmed and cannot be retried automatically.
             with db.connect() as conn:
                 condition = " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND c.submission_authorized=1 AND c.auto_submit_authorized=1)" if automatic else " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.submission_authorized=1)"
                 cur = conn.execute("UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=?,stage='Send attempted; outcome not yet known',updated_at=? WHERE id=? AND status='PREPARED_FOR_REVIEW' AND COALESCE(submission_timestamp,'')=''" + condition, (db.now(), db.now(), supplier_id))
                 if cur.rowcount != 1: raise ValueError("Campaign stopped or authorization changed, or supplier was already attempted; no click was made")
+                cur = conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'bbot','uncertain','unconfirmed',?)", (c["id"], supplier_id, db.now()))
+                attempt_id = cur.lastrowid
             clicked = True
             await submit.click(timeout=7000)
+            with db.connect() as conn:
+                conn.execute("UPDATE send_attempts SET click_state='observed' WHERE id=?", (attempt_id,))
+            db.log(c["id"], "Bbot's Send click completed; waiting for site confirmation.", "SUBMIT", supplier_id=supplier_id)
             try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
             except PlaywrightTimeout: pass
             await page.wait_for_timeout(1500)
@@ -1842,12 +2007,17 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                     await page.screenshot(path=f"data/{c['id']}-supplier-{supplier_id}-confirmation.png", full_page=True, timeout=10000)
                 except Exception as screenshot_error:
                     db.log(c["id"], f"Confirmation text was observed, but the screenshot could not be saved: {screenshot_error}", "VERIFY", "WARNING", supplier_id)
+            with db.connect() as conn:
+                conn.execute("UPDATE send_attempts SET outcome=?,confirmation=? WHERE id=?", ("confirmed" if success else "unconfirmed", confirmation[:1000], attempt_id))
             db.update_supplier(supplier_id, status="SUBMITTED" if success else "SUBMISSION_UNCONFIRMED", submission_confirmation=confirmation, stage="Supplier-site confirmation observed" if success else "Submission unconfirmed")
             db.log(c["id"], confirmation, "VERIFY", "INFO" if success else "WARNING", supplier_id)
             await _close_prepared_session(supplier_id)
         except Exception as exc:
             current = db.get_supplier(supplier_id)
-            if clicked or current.get("submission_timestamp"):
+            if not clicked and current.get("status") == "SUBMITTED":
+                db.log(c["id"], "A confirmed manual attempt was recorded during send checks; Bbot did not click Send.", "SUBMIT", "WARNING", supplier_id)
+                await _close_prepared_session(supplier_id)
+            elif clicked or current.get("submission_timestamp"):
                 db.update_supplier(supplier_id, status="SUBMISSION_UNCONFIRMED", error=str(exc)[:600], stage="Send outcome requires manual review")
                 db.log(c["id"], f"Post-approval send outcome requires manual review; it will not be retried: {exc}", "SUBMIT", "ERROR", supplier_id)
                 await _close_prepared_session(supplier_id)
@@ -1856,7 +2026,7 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                 restore_status = ("HUMAN_VERIFICATION_REQUIRED" if "human verification" in str(exc).lower() else
                                   "MANUAL_ACTION_REQUIRED" if automatic else (meta.get("detected_status") or "INQUIRY_FORM_FOUND"))
                 db.update_supplier(supplier_id, status=restore_status, submission_timestamp="", error=str(exc)[:600], stage="Send checks stopped before click; manual attention required" if automatic else "Approval checks failed before click; review and prepare again")
-                db.log(c["id"], f"Send checks stopped before any submit click; no inquiry was sent: {exc}", "SUBMIT", "WARNING", supplier_id)
+                db.log(c["id"], f"Bbot send checks stopped before its submit click; manual site actions may not be fully tracked: {exc}", "SUBMIT", "WARNING", supplier_id)
                 await _close_prepared_session(supplier_id)
         return db.get_supplier(supplier_id)
 
@@ -1885,7 +2055,9 @@ async def automatic_submit_supplier(supplier_id: int):
             raise RuntimeError("The form could not be prepared for automatic submission")
         if not await _wait_for_auto_campaign(campaign_id):
             await _close_prepared_session(supplier_id)
-            db.update_supplier(supplier_id, status="INQUIRY_FORM_FOUND", stage="Campaign stopped before send; no inquiry sent")
+            current = db.get_supplier(supplier_id)
+            if current and current["status"] == "PREPARED_FOR_REVIEW":
+                db.update_supplier(supplier_id, status="INQUIRY_FORM_FOUND", stage="Campaign stopped before send; no Bbot click was made")
             return db.get_supplier(supplier_id)
         return await submit_one(supplier_id, automatic=True)
     except Exception as exc:

@@ -16,6 +16,7 @@ python -m unittest discover -s tests -v
 node tests/test_supplier_filters.js
 node tests/test_form_validation.js
 node tests/test_supplier_review_table.js
+node tests/test_manual_click_observer.js
 node tests/test_supplier_dom.js
 ```
 
@@ -65,3 +66,7 @@ Offline tests exercise detection and safe preparation of a visible contact form 
 ## Supplier review contact display
 
 Offline UI fixtures verify that the review table has seven columns, hides the Made-in-China Contact Us column, and displays only deduplicated non-excluded email addresses from all stored supplier-email sources. Gmail/Googlemail, Outlook, Yahoo, 163.com and QQ domains and their subdomains are excluded from this table display, including common regional Outlook/Yahoo domains. The display rule does not alter stored data, email-availability filtering, copied reviews, exports, discovery or sends.
+
+## Send-attempt accounting
+
+Mocked tests cover atomic Bbot claims, successful clicks, ambiguous click failures, multiple observed manual clicks, attempt/confirmation separation, observer unavailability, stale success messages, confirmation races, no double-counting of Bbot clicks, old records, and restart preservation. A real browser is still needed to verify trusted-event handling and timing against a controlled form; observation is best effort and must not be used as proof of delivery or as a complete audit of all manual submissions.

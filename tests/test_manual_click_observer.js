@@ -1,0 +1,22 @@
+// Exercise the actual installed browser listener without network or a browser.
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const source=fs.readFileSync('app/engine.py','utf8');
+const match=source.match(/_MANUAL_CLICK_OBSERVER = r"""([\s\S]*?)"""/);
+assert(match,'observer source missing');
+const install=eval(`(${match[1]})`);
+let handler, observed=[];
+const button={};
+const root={querySelectorAll:s=>s==='#send'?[button]:[],addEventListener:(name,fn,capture)=>{assert.equal(name,'click');assert.equal(capture,true);handler=fn;}};
+global.window={notify:event=>{observed.push(event)}};
+global.location={href:'https://vendor.example/contact'};
+window.top={document:{body:{innerText:'Contact us'}}};
+assert.equal(install(root,{binding:'notify',selector:'#send',index:0,markers:['thank you for your inquiry']}),true);
+handler({isTrusted:false,composedPath:()=>[button,root]});
+handler({isTrusted:true,composedPath:()=>[{},root]});
+assert.deepEqual(observed,[]);
+handler({isTrusted:true,composedPath:()=>[{},button,root]});
+handler({isTrusted:true,composedPath:()=>[button,root]});
+assert.deepEqual(observed,[{kind:'click',url:location.href,baseline:[]},{kind:'click',url:location.href,baseline:[]}]);
+assert.equal(install(root,{binding:'notify',selector:'#missing',index:0}),false);
+console.log('Manual click observer fixture tests passed.');

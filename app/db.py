@@ -57,6 +57,14 @@ def init_db():
           supplier_id INTEGER REFERENCES suppliers(id) ON DELETE SET NULL, timestamp TEXT NOT NULL, level TEXT NOT NULL,
           stage TEXT NOT NULL, message TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS send_attempts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          supplier_id INTEGER NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+          actor TEXT NOT NULL, click_state TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'unconfirmed',
+          timestamp TEXT NOT NULL, confirmation TEXT NOT NULL DEFAULT ''
+        );
+        CREATE INDEX IF NOT EXISTS idx_send_attempts_campaign ON send_attempts(campaign_id, supplier_id, id);
         CREATE INDEX IF NOT EXISTS idx_suppliers_campaign ON suppliers(campaign_id);
         CREATE INDEX IF NOT EXISTS idx_events_campaign ON events(campaign_id, id);
         """)
@@ -236,13 +244,25 @@ def get_supplier(supplier_id: int):
 def stats(campaign_id: str):
     with connect() as c:
         rows = c.execute("SELECT status,COUNT(*) n FROM suppliers WHERE campaign_id=? GROUP BY status", (campaign_id,)).fetchall()
+        attempt_counts = c.execute("SELECT COALESCE(SUM(click_state='observed'),0), COALESCE(SUM(click_state='uncertain'),0) FROM send_attempts WHERE campaign_id=?", (campaign_id,)).fetchone()
+        legacy = c.execute("""SELECT COUNT(*) FROM suppliers s WHERE s.campaign_id=? AND COALESCE(s.submission_timestamp,'')!=''
+                           AND NOT EXISTS (SELECT 1 FROM send_attempts a WHERE a.supplier_id=s.id)""", (campaign_id,)).fetchone()[0]
     by = {r["status"]: r["n"] for r in rows}
     issue_statuses = ("FAILED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "WEBSITE_NOT_FOUND", "WEBSITE_REVIEW_REQUIRED", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
     return {"discovered": sum(by.values()), "processed": sum(v for k,v in by.items() if k not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED")),
             "submitted": by.get("SUBMITTED", 0), "unconfirmed": by.get("SUBMISSION_UNCONFIRMED", 0),
+            "send_attempts": attempt_counts[0], "uncertain_clicks": attempt_counts[1], "legacy_attempts": legacy,
             "skipped": by.get("SKIPPED", 0), "errors": sum(by.get(status, 0) for status in issue_statuses),
             "by_status": by}
 
+
+
+def send_attempts(campaign_id: str) -> dict[int, list[dict]]:
+    with connect() as c:
+        rows = c.execute("SELECT id,supplier_id,actor,click_state,outcome,timestamp,confirmation FROM send_attempts WHERE campaign_id=? ORDER BY id", (campaign_id,)).fetchall()
+    result = {}
+    for row in rows: result.setdefault(row["supplier_id"], []).append(dict(row))
+    return result
 
 def set_campaign_state(campaign_id: str, state: str, error: str = ""):
     with connect() as c:

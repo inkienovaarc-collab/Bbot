@@ -7,8 +7,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from app import db
-from app.engine import _PREPARED_SESSIONS, _guard_automatic_route, _wait_for_auto_campaign, automatic_submit_supplier, prepare_discovered_supplier, prepare_one, close_prepared_one, submit_one
-from app.main import app, lifespan, CampaignIn, create_campaign, authorize_auto_submit
+from app.engine import _PREPARED_SESSIONS, _guard_automatic_route, _wait_for_auto_campaign, automatic_submit_supplier, prepare_discovered_supplier, prepare_one, close_prepared_one, submit_one, _confirm_manual_attempt
+from app.main import app, lifespan, get_campaign, CampaignIn, create_campaign, authorize_auto_submit
 
 
 class AutomaticSendTests(unittest.TestCase):
@@ -54,7 +54,7 @@ class AutomaticSendTests(unittest.TestCase):
         invalid = MagicMock(); invalid.count = AsyncMock(return_value=0)
         form = MagicMock()
         form.count = AsyncMock(return_value=1); form.is_visible = AsyncMock(return_value=True); form.get_attribute = AsyncMock(return_value='/contact')
-        form.evaluate = AsyncMock(return_value=[])
+        form.evaluate = AsyncMock(side_effect=lambda script, *args: True if 'Observe only trusted clicks' in script else [])
         self.form = form; self.invalid = invalid
         def form_locator(selector):
             if selector == ':invalid': return invalid
@@ -66,7 +66,8 @@ class AutomaticSendTests(unittest.TestCase):
         self.page = MagicMock(); self.page.url = self.frame.url; self.page.frames = [self.frame]; self.page.is_closed.return_value = False
         self.page.wait_for_load_state = AsyncMock(); self.page.wait_for_timeout = AsyncMock(); self.page.screenshot = AsyncMock()
         self.body = self.page.locator.return_value; self.body.inner_text = AsyncMock(side_effect=['Contact us', 'Thank you for your inquiry'])
-        context = MagicMock(); context.route = AsyncMock(); context.route_web_socket = AsyncMock(); context.new_page = AsyncMock(return_value=self.page)
+        context = MagicMock(); context.route = AsyncMock(); context.route_web_socket = AsyncMock(); context.expose_binding = AsyncMock(); context.new_page = AsyncMock(return_value=self.page)
+        self.context = context
         self.browser = MagicMock(); self.browser.is_connected.return_value = True; self.browser.new_context = AsyncMock(return_value=context); self.browser.close = AsyncMock()
         self.playwright = MagicMock(); self.playwright.chromium.launch = AsyncMock(return_value=self.browser); self.playwright.stop = AsyncMock()
         factory = MagicMock(); factory.start = AsyncMock(return_value=self.playwright)
@@ -95,10 +96,22 @@ class AutomaticSendTests(unittest.TestCase):
         self.assertEqual(result['status'], 'SUBMITTED')
         self.assertEqual(self.values['message'], '  Exact inquiry.\nSecond line.  ')
         self.assertIn('thank you for your inquiry', result['submission_confirmation'])
+        self.assertEqual(db.stats('c1')['send_attempts'], 1)
+        self.assertEqual(db.send_attempts('c1')[self.sid][0]['actor'], 'bbot')
+        self.assertEqual(db.send_attempts('c1')[self.sid][0]['outcome'], 'confirmed')
         self.assertTrue(result['submission_timestamp'])
         self.button.click.assert_awaited_once()
         self.playwright.chromium.launch.assert_awaited_once_with(headless=True)
         self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_visible_automatic_send_records_only_one_bbot_attempt(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1 WHERE id='c1'")
+        result=self.run_auto()
+        self.assertEqual(result['status'],'SUBMITTED')
+        self.assertEqual(result['stage'],'Supplier-site confirmation observed')
+        self.assertEqual(db.stats('c1')['send_attempts'],1)
+        self.assertEqual(db.send_attempts('c1')[self.sid][0]['actor'],'bbot')
+        self.button.click.assert_awaited_once()
 
     def test_legacy_authorization_alone_never_automatically_sends(self):
         with db.connect() as c: c.execute("UPDATE campaigns SET auto_submit_authorized=0 WHERE id='c1'")
@@ -117,6 +130,8 @@ class AutomaticSendTests(unittest.TestCase):
         result = self.run_auto()
         self.assertEqual(result['status'], 'SUBMISSION_UNCONFIRMED')
         self.assertTrue(result['submission_timestamp'])
+        self.assertEqual(db.stats('c1')['send_attempts'], 0)
+        self.assertEqual(db.stats('c1')['uncertain_clicks'], 1)
         self.run_auto(); self.button.click.assert_awaited_once()
 
     def test_preclick_challenge_requires_human_and_never_clicks(self):
@@ -383,6 +398,140 @@ class AutomaticSendTests(unittest.TestCase):
         self.assertFalse(closed['form_map']['__form__']['review_session_open'])
         self.button.click.assert_not_awaited(); self.browser.close.assert_awaited_once()
 
+    def test_manual_clicks_are_counted_individually_and_never_automatically_retried(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        async def run():
+            with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector), patch('app.engine._confirm_manual_attempt',new_callable=AsyncMock):
+                result=await prepare_discovered_supplier(self.sid)
+                self.assertEqual(result['form_map']['__form__']['manual_tracking'],'active')
+                callback=self.context.expose_binding.await_args.args[1]
+                await callback({'page':self.page,'frame':self.frame},{'kind':'click','url':self.frame.url,'baseline':[]})
+                await callback({'page':self.page,'frame':self.frame},{'kind':'click','url':self.frame.url,'baseline':[]})
+                await callback({'page':MagicMock(),'frame':self.frame},{'kind':'click','url':self.frame.url,'baseline':[]})
+                await callback({'page':self.page,'frame':self.frame},{'kind':'click','url':'https://other.example/contact'})
+                await asyncio.sleep(0)
+                saved=db.get_supplier(self.sid)
+                self.assertEqual(saved['status'],'SUBMISSION_UNCONFIRMED')
+                self.assertEqual(db.stats('c1')['send_attempts'],2)
+                campaign=get_campaign('c1')
+                self.assertEqual(campaign['stats']['send_attempts'],2)
+                self.assertEqual(len(campaign['suppliers'][0]['send_attempts']),2)
+                self.assertEqual([x['actor'] for x in db.send_attempts('c1')[self.sid]],['manual','manual'])
+                self.assertTrue(saved['submission_timestamp'])
+                self.assertEqual((await prepare_one(self.sid))['status'],'SUBMISSION_UNCONFIRMED')
+                closed=await close_prepared_one(self.sid)
+                self.assertEqual(closed['status'],'SUBMISSION_UNCONFIRMED')
+        self.page.bring_to_front=AsyncMock()
+        asyncio.run(run())
+        self.button.click.assert_not_awaited()
+        self.run_auto(); self.button.click.assert_not_awaited()
+
+    def test_manual_click_and_visible_confirmation_updates_supplier_and_attempt(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        async def run():
+            with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+                await prepare_discovered_supplier(self.sid)
+                callback=self.context.expose_binding.await_args.args[1]
+                await callback({'page':self.page,'frame':self.frame},{'kind':'click','url':self.frame.url,'baseline':[]})
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+                saved=db.get_supplier(self.sid)
+                self.assertEqual(saved['status'],'SUBMITTED')
+                self.assertIn('thank you for your inquiry',saved['submission_confirmation'])
+                self.assertEqual(db.send_attempts('c1')[self.sid][0]['outcome'],'confirmed')
+                self.assertEqual((await close_prepared_one(self.sid))['status'],'SUBMITTED')
+        asyncio.run(run())
+        self.button.click.assert_not_awaited()
+
+    def test_manual_confirmation_already_in_baseline_does_not_confirm_click(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        self.body.inner_text = AsyncMock(return_value='Thank you for your inquiry')
+        async def run():
+            with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+                await prepare_discovered_supplier(self.sid)
+                callback=self.context.expose_binding.await_args.args[1]
+                await callback({'page':self.page,'frame':self.frame},{'kind':'click','url':self.frame.url,'baseline':['thank you for your inquiry']})
+                await asyncio.sleep(0); await asyncio.sleep(0)
+                self.assertEqual(db.get_supplier(self.sid)['status'],'SUBMISSION_UNCONFIRMED')
+                self.assertEqual(db.send_attempts('c1')[self.sid][0]['outcome'],'unconfirmed')
+                await close_prepared_one(self.sid)
+        asyncio.run(run())
+
+    def test_bbot_approved_click_is_not_counted_as_manual_too(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+        fields=db.get_supplier(self.sid)['form_map']; fields['__form__']['score']=95
+        db.update_supplier(self.sid,form_map=fields)
+        async def run():
+            prepared=await prepare_discovered_supplier(self.sid)
+            self.assertEqual(prepared['status'],'PREPARED_FOR_REVIEW')
+            callback=self.context.expose_binding.await_args.args[1]
+            async def click(**kwargs): await callback({'page':self.page,'frame':self.frame},{'kind':'click','url':self.frame.url,'baseline':[]})
+            self.button.click=AsyncMock(side_effect=click)
+            result=await submit_one(self.sid)
+            self.assertEqual(result['status'],'SUBMITTED')
+            self.assertEqual(db.stats('c1')['send_attempts'],1)
+            self.assertEqual([x['actor'] for x in db.send_attempts('c1')[self.sid]],['bbot'])
+        asyncio.run(run())
+
+    def test_tracking_unavailable_is_recorded_without_a_false_count(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+        _,detector=self.verification_mapping()
+        self.form.evaluate=AsyncMock(return_value=False)
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True), patch('app.engine.InquiryFormDetector',return_value=detector):
+            saved=asyncio.run(prepare_discovered_supplier(self.sid))
+        self.assertEqual(saved['form_map']['__form__']['manual_tracking'],'unavailable')
+        self.assertEqual(db.stats('c1')['send_attempts'],0)
+        asyncio.run(close_prepared_one(self.sid))
+
+    def test_confirmation_of_old_attempt_is_not_attributed_to_later_click(self):
+        with db.connect() as c:
+            one=c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'manual','observed','unconfirmed',?)",('c1',self.sid,db.now())).lastrowid
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'manual','observed','unconfirmed',?)",('c1',self.sid,db.now()))
+        db.update_supplier(self.sid,status='SUBMISSION_UNCONFIRMED',submission_timestamp=db.now())
+        session={'page':self.page,'form':self.form,'fields':{},'baseline_text':'Contact us'}
+        asyncio.run(_confirm_manual_attempt(self.sid,one,session))
+        self.assertEqual(db.get_supplier(self.sid)['status'],'SUBMISSION_UNCONFIRMED')
+        self.assertEqual(db.send_attempts('c1')[self.sid][0]['outcome'],'unconfirmed')
+
+    def test_restart_of_exposed_review_requires_manual_attention(self):
+        fields=db.get_supplier(self.sid)['form_map']; fields['__form__'].update(review_session_open=True,detected_status='INQUIRY_FORM_FOUND')
+        db.update_supplier(self.sid,status='PREPARED_FOR_REVIEW',form_map=fields)
+        async def restart():
+            async with lifespan(app):
+                saved=db.get_supplier(self.sid)
+                self.assertEqual(saved['status'],'MANUAL_ACTION_REQUIRED')
+                self.assertFalse(saved['form_map']['__form__']['review_session_open'])
+        asyncio.run(restart())
+
+    def test_restart_keeps_attempted_status_and_clears_review_window_flag(self):
+        fields=db.get_supplier(self.sid)['form_map'];fields['__form__']['review_session_open']=True
+        db.update_supplier(self.sid,status='SUBMISSION_UNCONFIRMED',submission_timestamp=db.now(),form_map=fields)
+        async def restart():
+            async with lifespan(app):
+                saved=db.get_supplier(self.sid)
+                self.assertEqual(saved['status'],'SUBMISSION_UNCONFIRMED')
+                self.assertFalse(saved['form_map']['__form__']['review_session_open'])
+        asyncio.run(restart())
+
+    def test_attempt_ledger_survives_init_and_cascades_on_campaign_delete(self):
+        with db.connect() as c:
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'manual','observed','unconfirmed',?)",('c1',self.sid,db.now()))
+            c.execute("UPDATE campaigns SET state='STOPPED' WHERE id='c1'")
+        db.init_db(); db.init_db()
+        self.assertEqual(db.stats('c1')['send_attempts'],1)
+        self.assertTrue(db.delete_campaign('c1'))
+        with db.connect() as c: self.assertEqual(c.execute('SELECT COUNT(*) FROM send_attempts').fetchone()[0],0)
+
+    def test_older_submission_is_separate_from_new_tracked_click_count(self):
+        db.update_supplier(self.sid,status='SUBMISSION_UNCONFIRMED',submission_timestamp=db.now())
+        stats=db.stats('c1')
+        self.assertEqual(stats['legacy_attempts'],1)
+        self.assertEqual(stats['send_attempts'],0)
+        self.assertEqual(stats['uncertain_clicks'],0)
+
     def test_verification_overlap_or_changed_form_never_gets_filled(self):
         fields,detector=self.verification_mapping()
         fields['__form__']['verification_fields'][0]['selector']='#message'
@@ -459,7 +608,10 @@ class AutomaticSendTests(unittest.TestCase):
         self.playwright.chromium.launch.assert_awaited_once_with(headless=False)
         self.button.click.assert_not_awaited()
         with self.assertRaises(PermissionError): asyncio.run(submit_one(self.sid))
-        asyncio.run(close_prepared_one(self.sid))
+        closed=asyncio.run(close_prepared_one(self.sid))
+        self.assertEqual(closed['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertEqual(self.run_auto()['status'],'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
 
     def test_unsafe_destination_never_clicks(self):
         supplier = db.get_supplier(self.sid); fields = supplier['form_map']; fields['__form__']['destination_safe_public_http'] = False

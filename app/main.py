@@ -73,14 +73,22 @@ async def lifespan(app: FastAPI):
     # Interrupted runs are paused so they can be resumed from the last committed supplier stage.
     with db.connect() as c:
         c.execute("UPDATE campaigns SET state='PAUSED',stage='Recovered after server restart',updated_at=? WHERE state='RUNNING'", (db.now(),))
-        prepared = c.execute("SELECT id,status,form_map FROM suppliers WHERE status IN ('PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','HUMAN_VERIFICATION_REQUIRED')").fetchall()
+        prepared = c.execute("SELECT id,status,form_map FROM suppliers WHERE status IN ('PREPARED_FOR_REVIEW','PREPARATION_NEEDS_REVIEW','HUMAN_VERIFICATION_REQUIRED','SUBMISSION_UNCONFIRMED','SUBMITTED')").fetchall()
         for row in prepared:
             try: fields = json.loads(row['form_map'] or '{}'); metadata = fields.get('__form__', {})
             except Exception: fields = {}; metadata = {}
-            if row['status'] == 'HUMAN_VERIFICATION_REQUIRED' and not metadata.get('review_session_open'): continue
+            protected = ('HUMAN_VERIFICATION_REQUIRED','SUBMISSION_UNCONFIRMED','SUBMITTED')
+            if row['status'] in protected and not metadata.get('review_session_open'): continue
+            was_visible = bool(metadata.get('review_session_open'))
             metadata['review_session_open'] = False
-            restored = ('HUMAN_VERIFICATION_REQUIRED' if row['status'] == 'HUMAN_VERIFICATION_REQUIRED' else
-                        metadata.get('review_restore_status') or metadata.get('detected_status') or 'INQUIRY_FORM_FOUND')
+            prior = metadata.get('review_restore_status') or metadata.get('detected_status') or 'INQUIRY_FORM_FOUND'
+            if row['status'] in protected:
+                restored = row['status']
+            elif was_visible:
+                metadata['review_restore_status'] = prior
+                restored = 'HUMAN_VERIFICATION_REQUIRED' if prior == 'HUMAN_VERIFICATION_REQUIRED' else 'MANUAL_ACTION_REQUIRED'
+            else:
+                restored = prior
             c.execute("UPDATE suppliers SET status=?,form_map=?,stage='Prepared browser session lost after server restart; prepare again before review',updated_at=? WHERE id=?",
                       (restored, json.dumps(fields, ensure_ascii=False), db.now(), row['id']))
     try:
@@ -194,7 +202,10 @@ def get_campaign(cid: str):
     if not c: raise HTTPException(404,"Campaign not found")
     c["stats"]=db.stats(cid)
     c["suppliers"]=db.suppliers(cid)
+    attempts = db.send_attempts(cid)
     for supplier in c["suppliers"]:
+        supplier["send_attempts"] = attempts.get(supplier["id"], [])
+        supplier["legacy_attempt"] = bool(supplier.get("submission_timestamp") and not supplier["send_attempts"])
         supplier["confirmation_screenshot_available"] = bool(_confirmation_screenshot(supplier))
     c["worker_active"]=worker_active(cid)
     return c

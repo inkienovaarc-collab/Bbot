@@ -424,8 +424,8 @@ Unlabeled marketing copy that must not be treated as contact data."""
             _PREPARED_SESSIONS.pop(sid, None)
         self.assertTrue(browser.closed)
         self.assertTrue(playwright.stopped)
-        self.assertEqual(result["status"], "INQUIRY_FORM_FOUND")
-        self.assertEqual(result["stage"], "Review browser closed; manual actions on the site are not tracked")
+        self.assertEqual(result["status"], "MANUAL_ACTION_REQUIRED")
+        self.assertEqual(result["stage"], "Review browser closed; manual actions may not be fully tracked")
 
     def test_successful_preparation_retains_browser_until_closed(self):
         with db.connect() as c:

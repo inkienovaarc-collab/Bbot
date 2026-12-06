@@ -36,3 +36,7 @@
 .supplier-filters input,.supplier-filters select{width:100%;min-width:0;border:1px solid #dce4de;border-radius:5px;padding:7px;background:#fff;color:var(--ink);font:11px 'DM Sans',sans-serif}
 .submission-evidence{margin-top:7px;font-size:10px;line-height:1.5;overflow-wrap:anywhere;color:#395847;max-width:240px}
 .status.MANUAL_ACTION_REQUIRED{background:#fff3db;color:#8b641d}
+
+/* Six campaign totals; detail under the attempt count distinguishes uncertain history. */
+@media(min-width:901px){.metric-row{grid-template-columns:repeat(6,1fr)}}
+.metric small{display:block;color:#7d8981;font-size:9px;margin-top:5px}
