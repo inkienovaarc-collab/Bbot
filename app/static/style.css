@@ -12,8 +12,8 @@
 .status.PREPARED_FOR_REVIEW{background:#e3f4e8;color:#21613c}.status.FORM_FOUND_FIELD_MAPPING_INCOMPLETE,.status.FORM_FOUND_NEEDS_REVIEW,.status.FORM_FOUND_VALIDATION_FAILED,.status.FORM_FOUND_DESTINATION_UNVERIFIED,.status.FORM_INACCESSIBLE{background:#fff3db;color:#8b641d}
 .delete-campaign:disabled,.danger:disabled{opacity:.55;cursor:wait}
 
-/* Supplier review remains navigable even with a long, wide table. */
-#detailView .table-wrap{max-height:min(68vh,680px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+/* Show the full supplier table; horizontal scrolling remains available above and below it. */
+#detailView .table-wrap{overflow-x:auto;scrollbar-gutter:stable}
 #detailView .table-wrap thead th{position:sticky;top:0;z-index:2;box-shadow:0 1px 0 var(--line)}
 
 /* Keep sidebar controls available while allowing the workspace to reclaim its width. */

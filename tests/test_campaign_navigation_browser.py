@@ -149,6 +149,30 @@ class CampaignNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.page.locator('#retrySelectedSuppliers').is_disabled())
         self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
 
+    async def test_supplier_table_shows_all_rows_and_keeps_both_horizontal_scrollbars(self):
+        self.campaigns['one']['suppliers']=[{'id':i,'name':f'Supplier {i}','status':'DISCOVERED','retry_eligible':True,
+            'profile_url':f'https://supplier{i}.en.made-in-china.com/'} for i in range(1,31)]
+        await self.page.set_viewport_size({'width':1366,'height':768})
+        await self.page.goto('https://fixture.test/?campaign=one')
+        await self.assert_campaign('First campaign')
+        await self.page.locator('#supplierBody tr[data-supplier-id]').nth(29).wait_for(state='attached')
+        table=self.page.locator('#supplierTableScroll')
+        top=self.page.locator('#supplierScrollTop')
+        geometry=await table.evaluate('el=>({height:el.clientHeight, scrollHeight:el.scrollHeight, maxHeight:getComputedStyle(el).maxHeight})')
+        self.assertEqual(geometry['maxHeight'],'none')
+        self.assertGreater(geometry['height'],680)
+        self.assertLessEqual(geometry['scrollHeight'],geometry['height']+1)
+        for width in (1366,600):
+            await self.page.set_viewport_size({'width':width,'height':768})
+            await self.page.wait_for_timeout(100)
+            self.assertTrue(await top.evaluate('el=>el.scrollWidth>el.clientWidth'))
+            await top.evaluate('el=>el.scrollLeft=150')
+            await self.page.wait_for_function("document.querySelector('#supplierTableScroll').scrollLeft > 0")
+            self.assertEqual(await top.evaluate('el=>el.scrollLeft'),await table.evaluate('el=>el.scrollLeft'))
+            await table.evaluate('el=>el.scrollLeft=0')
+            await self.page.wait_for_function("document.querySelector('#supplierScrollTop').scrollLeft === 0")
+        self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
+
     async def test_late_response_does_not_block_or_replace_new_campaign(self):
         await self.open_list()
         self.delayed_id='one'
