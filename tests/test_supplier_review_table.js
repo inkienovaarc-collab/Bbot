@@ -8,7 +8,7 @@ function part(start,end){
  assert(from>=0&&to>from,`Missing ${start}`);return source.slice(from,to);
 }
 const elements = {};
-const sandbox={URL,console,window:{},setTimeout,renderedDetailId:null,currentCampaignData:null,
+const sandbox={URL,console,window:{},setTimeout,selectedSuppliers:new Set(),renderedDetailId:null,currentCampaignData:null,
  statusLabel:s=>(s||'CREATED').replaceAll('_',' '),bindDetailViewEvents:()=>{},syncSupplierRows:()=>{},
  $:selector=>elements[selector]||(elements[selector]={addEventListener(){},firstElementChild:{style:{}},scrollWidth:1200})};
 vm.createContext(sandbox);
@@ -59,6 +59,9 @@ assert.equal((shell.match(/<th>/g)||[]).length,7);
 assert(!shell.includes('<th>Made-in-China supplier Contact Us page</th>'));
 assert(shell.includes('colspan="7"'));
 assert(shell.includes('id="metricAttempts"')&&shell.includes('Send attempts · observed clicks'));
+assert(!shell.includes('metricUnconfirmed'));
+assert(shell.includes('id="retrySelectedSuppliers"'));
+assert(shell.includes('delivery are not verified'));
 const attempted=sandbox.supplierRow({...verification,status:'SUBMISSION_UNCONFIRMED',send_attempts:[
  {actor:'manual',click_state:'observed',outcome:'unconfirmed',timestamp:'2026-12-01T00:00:00Z'},
  {actor:'bbot',click_state:'uncertain',outcome:'unconfirmed',timestamp:'2026-12-01T00:01:00Z'}],

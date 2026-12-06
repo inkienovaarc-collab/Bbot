@@ -82,7 +82,7 @@ def init_db():
             "region": "TEXT NOT NULL DEFAULT ''", "postal_code": "TEXT NOT NULL DEFAULT ''", "website": "TEXT NOT NULL DEFAULT ''",
             "email_verified": "INTEGER NOT NULL DEFAULT 0", "phone_verified": "INTEGER NOT NULL DEFAULT 0",
             "show_browser": "INTEGER NOT NULL DEFAULT 0", "auto_submit_authorized": "INTEGER NOT NULL DEFAULT 0",
-            "discovery_limit": "INTEGER",
+            "discovery_limit": "INTEGER", "retry_selection": "TEXT",
         }
         for column, definition in campaign_additions.items():
             if column not in campaign_columns:
@@ -211,7 +211,7 @@ def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
                WHERE campaign_id=? AND status NOT IN (?,?,?,?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
             (now(), campaign_id, *protected),
         )
-        c.execute("UPDATE campaigns SET state='CREATED',error='',stage='Restart queued',updated_at=? WHERE id=?", (now(), campaign_id))
+        c.execute("UPDATE campaigns SET state='CREATED',retry_selection=NULL,error='',stage='Restart queued',updated_at=? WHERE id=?", (now(), campaign_id))
         return True, cursor.rowcount, protected_count
 
 

@@ -40,3 +40,5 @@
 /* Six campaign totals; detail under the attempt count distinguishes uncertain history. */
 @media(min-width:901px){.metric-row{grid-template-columns:repeat(6,1fr)}}
 .metric small{display:block;color:#7d8981;font-size:9px;margin-top:5px}
+
+.retry-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 16px 4px}.retry-note{padding:4px 16px 12px}.retry-select-label{display:flex;align-items:center;gap:6px}.retry-select-label input{width:auto;flex:none}

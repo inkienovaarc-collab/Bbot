@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from playwright.async_api import async_playwright
 from app import db
-from app.engine import automatic_submit_supplier
+from app.engine import automatic_submit_supplier, _MANUAL_CLICK_OBSERVER
 from app.form_detector import InquiryFormDetector
 
 HTML = '''<!doctype html><html><body><h1>Contact us</h1>
@@ -119,3 +119,24 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.stats('fixture')['send_attempts'],0)
         self.assertFalse(result.get('submission_timestamp'))
         self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)
+
+    async def test_trusted_manual_click_reports_only_required_field_completeness(self):
+        browser=await self.launch(headless=True)
+        try:
+            context=await browser.new_context(); page=await context.new_page()
+            await page.set_content('<form><textarea id="message" required></textarea><input id="verify" required><button id="send" type="button">Send</button></form>')
+            events=[]
+            async def observed(source, data): events.append(data)
+            await context.expose_binding('observe_test',observed)
+            cfg={'binding':'observe_test','selector':'#send','index':0,'has_message_mapping':True,
+                 'required_mappings':[{'selector':'#message','index':0}], 'verification_required':True,
+                 'verification_mappings':[{'selector':'#verify','index':0}]}
+            self.assertTrue(await page.locator('form').evaluate(_MANUAL_CLICK_OBSERVER,cfg))
+            await page.locator('#message').fill('Private inquiry')
+            await page.locator('#send').click(); await page.wait_for_timeout(100)
+            self.assertFalse(events[-1]['required_complete'])
+            await page.locator('#verify').fill('Private code')
+            await page.locator('#send').click(); await page.wait_for_timeout(100)
+            self.assertTrue(events[-1]['required_complete'])
+            self.assertNotIn('Private',str(events))
+        finally: await browser.close()

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db
-from .engine import campaign_has_review_activity, close_all_prepared_sessions, close_prepared_one, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one
+from .engine import campaign_has_review_activity, close_all_prepared_sessions, close_prepared_one, close_prepared_sessions_for_campaign, prepare_one, run_campaign, submit_one, select_retry_work
 
 TASKS: dict[str, asyncio.Task] = {}
 ROOT = Path(__file__).resolve().parent
@@ -51,6 +51,10 @@ class CampaignIn(BaseModel):
     submission_authorized: bool = False
     auto_submit_authorized: bool = False
     show_browser: bool = False
+
+
+class RetrySelection(BaseModel):
+    supplier_ids: list[int] = Field(min_length=1)
 
 
 class CampaignEdit(BaseModel):
@@ -203,7 +207,10 @@ def get_campaign(cid: str):
     c["stats"]=db.stats(cid)
     c["suppliers"]=db.suppliers(cid)
     attempts = db.send_attempts(cid)
+    eligible, blocked = select_retry_work(c["suppliers"], attempts, [s["id"] for s in c["suppliers"]])
     for supplier in c["suppliers"]:
+        supplier["retry_eligible"] = supplier["id"] not in blocked
+        supplier["retry_block_reason"] = blocked.get(supplier["id"], "")
         supplier["send_attempts"] = attempts.get(supplier["id"], [])
         supplier["legacy_attempt"] = bool(supplier.get("submission_timestamp") and not supplier["send_attempts"])
         supplier["confirmation_screenshot_available"] = bool(_confirmation_screenshot(supplier))
@@ -214,8 +221,33 @@ def get_campaign(cid: str):
 async def start_worker(cid: str):
     active=TASKS.get(cid)
     if active and not active.done(): return
+    c = db.campaign(cid)
+    selection = json.loads(c["retry_selection"]) if c and c.get("retry_selection") else None
     db.set_campaign_state(cid,"RUNNING","")
-    TASKS[cid]=asyncio.create_task(run_campaign(cid), name=f"bbot-{cid}")
+    TASKS[cid]=asyncio.create_task(run_campaign(cid, selection), name=f"bbot-{cid}")
+
+
+@app.post("/api/campaigns/{cid}/retry-selected")
+async def retry_selected(cid: str, payload: RetrySelection):
+    campaign = db.campaign(cid)
+    if not campaign: raise HTTPException(404, "Campaign not found")
+    if worker_active(cid) or campaign["state"] in ("RUNNING", "PAUSED"):
+        raise HTTPException(409, "Stop the campaign and wait for its worker before retrying selected suppliers.")
+    suppliers = db.suppliers(cid)
+    if campaign_has_review_activity(cid, [s["id"] for s in suppliers]):
+        raise HTTPException(409, "Close review browsers and wait for supplier operations before retrying.")
+    ids = payload.supplier_ids
+    if len(set(ids)) != len(ids): raise HTTPException(400, "Each supplier can be selected only once.")
+    selected, blocked = select_retry_work(suppliers, db.send_attempts(cid), ids)
+    if blocked:
+        raise HTTPException(409, "No suppliers were queued: " + "; ".join(f"#{sid}: {reason}" for sid, reason in blocked.items()))
+    # No await between checks, durable scope and worker launch. The scope is
+    # retained over crashes/stops, so Resume cannot accidentally process others.
+    with db.connect() as conn:
+        conn.execute("UPDATE campaigns SET retry_selection=?,state='RUNNING',error='',stage='Selected retry queued',updated_at=? WHERE id=?", (json.dumps(ids), db.now(), cid))
+    TASKS[cid] = asyncio.create_task(run_campaign(cid, ids), name=f"bbot-selected-{cid}")
+    db.log(cid, f"Selected retry queued for {len(selected)} supplier(s) only. Existing send attempts remain protected; automatic sending follows campaign authorization.", "RETRY", "WARNING")
+    return {"state":"RUNNING", "selected_suppliers": ids}
 
 
 @app.post("/api/campaigns/{cid}/restart")
@@ -312,6 +344,9 @@ async def disable_auto_submit(cid: str):
 async def prepare(sid: int):
     s=db.get_supplier(sid)
     if not s: raise HTTPException(404,"Supplier not found")
+    campaign = db.campaign(s["campaign_id"])
+    if campaign and campaign.get("retry_selection") and worker_active(s["campaign_id"]):
+        raise HTTPException(409,"Wait for the selected-supplier retry to finish before opening a review browser.")
     try:
         return await prepare_one(sid)
     except ValueError as e: raise HTTPException(409,str(e))

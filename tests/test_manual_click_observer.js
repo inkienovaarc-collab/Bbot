@@ -1,22 +1,37 @@
-// Exercise the actual installed browser listener without network or a browser.
+// Exercise the actual installed listener without network or a browser.
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
-const source=fs.readFileSync('app/engine.py','utf8');
-const match=source.match(/_MANUAL_CLICK_OBSERVER = r"""([\s\S]*?)"""/);
+const match=fs.readFileSync('app/engine.py','utf8').match(/_MANUAL_CLICK_OBSERVER = r"""([\s\S]*?)"""/);
 assert(match,'observer source missing');
 const install=eval(`(${match[1]})`);
 let handler, observed=[];
 const button={};
-const root={querySelectorAll:s=>s==='#send'?[button]:[],addEventListener:(name,fn,capture)=>{assert.equal(name,'click');assert.equal(capture,true);handler=fn;}};
-global.window={notify:event=>{observed.push(event)}};
+function control(value,attrs={}){return {value,type:'text',isConnected:true,disabled:false,required:!!attrs.required,labels:[],validity:{valid:true},getAttribute:k=>attrs[k]||'',getBoundingClientRect:()=>({width:10,height:10})}}
+const message=control('Hello',{required:true}),verification=control('',{'aria-required':'true'}), extra=control('',{placeholder:'Company *'});
+const controls=[message,verification];
+const root={querySelectorAll:s=>s==='#send'?[button]:s==='#message'?[message]:s==='#verify'?[verification]:s.startsWith('input:not')?controls:[],addEventListener:(name,fn,capture)=>{assert.equal(name,'click');assert.equal(capture,true);handler=fn;}};
+global.getComputedStyle=()=>({display:'block',visibility:'visible',opacity:'1'});
+global.window={notify:event=>observed.push(event)};
 global.location={href:'https://vendor.example/contact'};
-window.top={document:{body:{innerText:'Contact us'}}};
-assert.equal(install(root,{binding:'notify',selector:'#send',index:0,markers:['thank you for your inquiry']}),true);
+const config={binding:'notify',selector:'#send',index:0,has_message_mapping:true,required_mappings:[{selector:'#message',index:0}],verification_required:true,verification_mappings:[{selector:'#verify',index:0}]};
+assert.equal(install(root,config),true);
 handler({isTrusted:false,composedPath:()=>[button,root]});
 handler({isTrusted:true,composedPath:()=>[{},root]});
 assert.deepEqual(observed,[]);
-handler({isTrusted:true,composedPath:()=>[{},button,root]});
 handler({isTrusted:true,composedPath:()=>[button,root]});
-assert.deepEqual(observed,[{kind:'click',url:location.href,baseline:[]},{kind:'click',url:location.href,baseline:[]}]);
+assert.equal(observed.at(-1).required_complete,false);
+verification.value='personal-code-not-sent';
+handler({isTrusted:true,composedPath:()=>[button,root]});
+assert.deepEqual(observed.at(-1),{kind:'click',url:location.href,required_complete:true});
+controls.push(extra);
+handler({isTrusted:true,composedPath:()=>[button,root]});
+assert.equal(observed.at(-1).required_complete,false);
+extra.value='Company'; message.validity.valid=false;
+handler({isTrusted:true,composedPath:()=>[button,root]});
+assert.equal(observed.at(-1).required_complete,false);
+message.validity.valid=true;config.has_unidentified_required=true;
+handler({isTrusted:true,composedPath:()=>[button,root]});
+assert.equal(observed.at(-1).required_complete,false);
+assert(!JSON.stringify(observed).includes('personal-code-not-sent'));
 assert.equal(install(root,{binding:'notify',selector:'#missing',index:0}),false);
 console.log('Manual click observer fixture tests passed.');

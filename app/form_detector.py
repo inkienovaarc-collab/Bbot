@@ -548,6 +548,7 @@ class InquiryFormDetector:
                 "destination_host":urlparse(urljoin(best["frame_url"], best.get("destination") or best["frame_url"])).hostname or "",
                 "missing_fields":missing, "required_unmapped_fields":required_unmapped, "validation_errors":validation_errors,
                 "unclassified_fields":[{"tag":f.get("tag",""),"type":f.get("type",""),"required":f.get("required",False),
+                                        "selector":f.get("selector", ""),"index":f.get("scope_index",f.get("index",-1)),
                                         "label":(" ".join(f.get("labels") or []) or f.get("placeholder") or f.get("aria_label") or f.get("name") or f.get("id") or "(no accessible label)")[:160]}
                                        for f in best.get("fields",[]) if f.get("role")=="unclassified"][:20],
                 "submit_label":best.get("submit_label", ""), "submit_button_enabled":best.get("submit_button_enabled",False),

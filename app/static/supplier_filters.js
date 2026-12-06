@@ -21,7 +21,9 @@
   const country=(s.country||(s.contact_details||{}).country||'').trim().toLowerCase();
   const email=!!(s.contact_email||(s.contact_details||{}).email||(s.supplier_emails||[]).length);
   const day=(s.processed_at||'').slice(0,10);
-  const evidence=s.status==='SUBMITTED'?'confirmed':s.status==='SUBMISSION_UNCONFIRMED'?'unconfirmed':'not_attempted';
+  const attempts=s.send_attempts||[];
+  const confirmed=attempts.some(a=>a.outcome==='confirmed')||(!attempts.length&&s.status==='SUBMITTED'&&/confirmation/i.test(s.submission_confirmation||''));
+  const evidence=confirmed?'confirmed':s.status==='SUBMITTED'?'clicked':s.status==='SUBMISSION_UNCONFIRMED'?'unconfirmed':'not_attempted';
   if(f.search&&!String(s.name||'').toLowerCase().includes(f.search.trim().toLowerCase()))return false;
   if(f.status&&(f.status==='__form_found__'?!formFound(s):s.status!==f.status))return false;
   if(f.action&&action(s)!==f.action)return false;
