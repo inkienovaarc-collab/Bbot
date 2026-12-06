@@ -95,7 +95,7 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
     async def test_boxless_main_form_is_used_not_footer(self):
         await self.detect_initial()
         result=await self.run_automatic()
-        self.assertEqual(result['status'],'SUBMITTED',result.get('error'))
+        self.assertEqual(result['status'],'SUBMITTED',(result,db.campaign('fixture')))
         self.assertTrue(result['form_map']['__form__']['boxless_scope_verified'])
         self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'Exact test inquiry')
         self.assertEqual(db.stats('fixture')['send_attempts'],1)
@@ -140,3 +140,21 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(events[-1]['required_complete'])
             self.assertNotIn('Private',str(events))
         finally: await browser.close()
+
+    async def test_selected_retry_detects_and_sends_saved_form_without_mic(self):
+        from app.engine import run_campaign
+        db.update_supplier(self.sid, status='FAILED', website_source='Made-in-China profile Website link')
+        with db.connect() as conn: conn.execute("UPDATE suppliers SET profile_url=? WHERE id=?", ('https://vendor.en.made-in-china.com/', self.sid))
+        wrapper=MagicMock(); wrapper.chromium.launch=AsyncMock(side_effect=self.launch); wrapper.stop=AsyncMock()
+        factory=MagicMock(); factory.__aenter__=AsyncMock(return_value=wrapper); factory.__aexit__=AsyncMock(return_value=False); factory.start=AsyncMock(return_value=wrapper)
+        with patch('app.engine.async_playwright',return_value=factory), \
+             patch('app.engine._guard_route',side_effect=self.route), \
+             patch('app.engine._guard_automatic_route',side_effect=self.route), \
+             patch('playwright.async_api.Page.screenshot',new_callable=AsyncMock):
+            await run_campaign('fixture',[self.sid])
+        result=db.get_supplier(self.sid)
+        self.assertEqual(result['status'],'SUBMITTED',(result,db.campaign('fixture')))
+        self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'Exact test inquiry')
+        self.assertEqual(db.stats('fixture')['send_attempts'],1)
+        self.assertTrue(self.requests)
+        self.assertTrue(all(method=='GET' and url==URL for method,url in self.requests),self.requests)

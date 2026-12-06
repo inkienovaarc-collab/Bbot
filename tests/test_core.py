@@ -462,7 +462,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         factory = MagicMock()
         factory.start = AsyncMock(return_value=playwright)
         try:
-            with patch("app.engine.async_playwright", return_value=factory), patch("app.engine._safe_goto", new_callable=AsyncMock), patch("app.engine._challenge", new_callable=AsyncMock, return_value=False):
+            with patch("app.engine.async_playwright", return_value=factory), patch("app.engine._safe_goto", new_callable=AsyncMock, return_value=None), patch("app.engine._challenge", new_callable=AsyncMock, return_value=False):
                 result = asyncio.run(prepare_one(sid))
             self.assertEqual(result["status"], "PREPARED_FOR_REVIEW")
             self.assertIn(sid, _PREPARED_SESSIONS)
@@ -482,6 +482,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
             sid = c.execute("SELECT id FROM suppliers WHERE campaign_id='c1'").fetchone()[0]
         db.update_supplier(sid, website_url="https://vendor.example", inquiry_form_url="https://vendor.example/contact", form_map={"__form__":{"conventional":True,"destination_safe_public_http":True,"destination_same_origin":True}})
         page = MagicMock()
+        page.url = "https://vendor.example/contact"
         page.is_closed.return_value = False
         context = MagicMock()
         context.route_web_socket = AsyncMock()
@@ -497,7 +498,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         factory = MagicMock()
         factory.start = AsyncMock(return_value=playwright)
         try:
-            with patch("app.engine.async_playwright", return_value=factory), patch("app.engine._safe_goto", new_callable=AsyncMock), patch("app.engine._challenge", new_callable=AsyncMock, return_value=True):
+            with patch("app.engine.async_playwright", return_value=factory), patch("app.engine._safe_goto", new_callable=AsyncMock, return_value=None), patch("app.engine._challenge", new_callable=AsyncMock, return_value=True):
                 result = asyncio.run(prepare_one(sid))
             self.assertEqual(result["status"], "PREPARATION_NEEDS_REVIEW")
             self.assertIn("sending blocked", result["stage"])

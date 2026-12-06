@@ -71,7 +71,7 @@ class AutomaticSendTests(unittest.TestCase):
         self.browser = MagicMock(); self.browser.is_connected.return_value = True; self.browser.new_context = AsyncMock(return_value=context); self.browser.close = AsyncMock()
         self.playwright = MagicMock(); self.playwright.chromium.launch = AsyncMock(return_value=self.browser); self.playwright.stop = AsyncMock()
         factory = MagicMock(); factory.start = AsyncMock(return_value=self.playwright)
-        self.patches = [patch('app.engine.async_playwright', return_value=factory), patch('app.engine._safe_goto', new_callable=AsyncMock), patch('app.engine._challenge', new_callable=AsyncMock, return_value=False)]
+        self.patches = [patch('app.engine.async_playwright', return_value=factory), patch('app.engine._safe_goto', new_callable=AsyncMock, return_value=None), patch('app.engine._challenge', new_callable=AsyncMock, return_value=False)]
         for p in self.patches: p.start()
 
     def tearDown(self):

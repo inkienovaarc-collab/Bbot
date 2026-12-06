@@ -78,3 +78,5 @@ Offline mocked tests and an optional intercepted Chromium fixture cover a zero-h
 ## Selected retries
 
 With a stopped campaign, select multiple eligible suppliers (including across filtered views) and retry. Only those records are processed, normal target limits do not exclude them, existing data/history remain, and auto-authorization applies. Attempted, ambiguous, manually exposed and verification-protected records are rejected. Interrupt/resume must retain the selected scope and never switch to a full campaign.
+
+Selected retries with a verified saved supplier site first revisit the saved supplier form page; if unavailable, an HTTP error, or no form is found, try contact navigation on the saved homepage. Check that cross-site redirects stop, challenges are not bypassed, duplicate and attempt protections apply, and a mixed selection routes only records without a verified saved website through Made-in-China. The intercepted Chromium fixture covers an authorized saved-page retry and its exact message/send click; all requests are local fixtures, not supplier outreach. Explicitly unverified sites must not use direct retry.
