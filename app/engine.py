@@ -1832,6 +1832,40 @@ def _same_form_fingerprint(old: dict, fresh: dict, *, same_locator: bool = False
     return True
 
 
+def _verification_labels_match(old: dict, fresh: dict) -> tuple[bool, bool]:
+    """Allow required-marker-only label changes only with a stable unique form identity."""
+    old_roles = {r for r in old if not r.startswith('__')}
+    new_roles = {r for r in fresh if not r.startswith('__')}
+    if old_roles != new_roles:
+        return False, False
+    def exact(label): return (label or '').strip().casefold()
+    if all(exact(old[r].get('label')) == exact(fresh[r].get('label')) for r in old_roles):
+        return True, False
+    def normalized(label):
+        text = re.sub(r'\s+', ' ', (label or '').strip().casefold())
+        text = re.sub(r'^(?:\*\s*)+', '', text)
+        return re.sub(r'(?:\s*\*)+$', '', text).strip()
+    if not all(normalized(old[r].get('label')) and normalized(old[r].get('label')) == normalized(fresh[r].get('label')) for r in old_roles):
+        return False, False
+    a, b = old.get('__form__', {}), fresh.get('__form__', {})
+    if (not a.get('conventional') or not b.get('conventional') or b.get('scope_equivalent_candidates') != 1
+            or b.get('scope_duplicate_roles') != [] or not b.get('form_selector') or not b.get('submit_supported')
+            or not b.get('submit_button_selector') or not isinstance(b.get('submit_button_index'), int) or b['submit_button_index'] < 0):
+        return False, False
+    if any(a.get(key) != b.get(key) for key in ('form_selector','form_index','submit_button_selector','submit_button_index','submit_label')):
+        return False, False
+    for role in old_roles:
+        left, right = old[role], fresh[role]
+        # Only stable, explicit ID/name selectors qualify; generic ordinal selectors
+        # can silently refer to a different control after a page changes.
+        selector = left.get('selector') or ''
+        if not (selector.startswith('[id=') or re.match(r'^(?:input|textarea|select)\[name=', selector)):
+            return False, False
+        if any(left.get(key) != right.get(key) for key in ('selector','index','tag','type','required')):
+            return False, False
+    return True, True
+
+
 async def _boxless_form_controls(form, fields: dict, *, require_enabled_button: bool = False):
     """Verify scoped controls before allowing a uniquely re-scanned boxless form."""
     if not await form.count(): raise RuntimeError("The inquiry form scope disappeared")
@@ -1946,6 +1980,11 @@ async def _log_preparation_diagnostics(supplier_id: int, trace: dict, exc: Excep
             known_statuses = {'INQUIRY_FORM_FOUND','HUMAN_VERIFICATION_REQUIRED','FORM_NOT_FOUND','FORM_INACCESSIBLE',
                               'FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED'}
             report['fresh_detection_status'] = status if status in known_statuses else 'unknown'
+        checks = trace.get('verification_checks')
+        if isinstance(checks, dict):
+            allowed_checks = {'score_sufficient','form_selector_present','verification_field_identified','message_present',
+                              'roles_match','labels_match','marker_only_labels_accepted','frame_url_match','frame_name_match','destination_match'}
+            report['verification_checks'] = {key:value for key,value in checks.items() if key in allowed_checks and isinstance(value, bool)}
         reason = trace.get('attention_reason')
         if reason in ('fill_failed','required_fields_unresolved','verification_required','review_required'):
             report['attention_reason'] = reason
@@ -2095,12 +2134,21 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             fresh_meta = fresh.get("__form__") or {}
             previous_roles = {role for role in fields if not role.startswith("__")}
             new_roles = {role for role in fresh if not role.startswith("__")}
-            same_labels = all((fields[r].get("label") or "").strip().casefold() == (fresh[r].get("label") or "").strip().casefold() for r in previous_roles & new_roles)
-            if (fresh_meta.get("score", 0) < 80 or not fresh_meta.get("form_selector") or not fresh_meta.get("verification_fields")
-                    or "message" not in new_roles or previous_roles != new_roles or not same_labels
-                    or fresh_meta.get("frame_url") != (meta.get("frame_url") or page.url)
-                    or (fresh_meta.get("frame_name") or "") != (meta.get("frame_name") or "")
-                    or fresh_meta.get("destination_url") != meta.get("destination_url")):
+            same_labels, marker_only_labels = _verification_labels_match(fields, fresh)
+            checks = {
+                'score_sufficient': fresh_meta.get("score", 0) >= 80,
+                'form_selector_present': bool(fresh_meta.get("form_selector")),
+                'verification_field_identified': bool(fresh_meta.get("verification_fields")),
+                'message_present': "message" in new_roles,
+                'roles_match': previous_roles == new_roles,
+                'labels_match': same_labels,
+                'marker_only_labels_accepted': marker_only_labels,
+                'frame_url_match': fresh_meta.get("frame_url") == (meta.get("frame_url") or page.url),
+                'frame_name_match': (fresh_meta.get("frame_name") or "") == (meta.get("frame_name") or ""),
+                'destination_match': fresh_meta.get("destination_url") == meta.get("destination_url"),
+            }
+            trace['verification_checks'] = checks
+            if not all(value for key, value in checks.items() if key != 'marker_only_labels_accepted'):
                 raise RuntimeError("Human verification blocks safe form re-identification; nothing was filled")
             verification_controls = {(f.get("selector"), int(f.get("index", 0))) for f in fresh_meta["verification_fields"]}
             if any((f.get("selector"), int(f.get("index", 0))) in verification_controls for r,f in fresh.items() if not r.startswith("__")):
