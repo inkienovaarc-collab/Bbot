@@ -237,7 +237,7 @@ function bindDetailViewEvents(){
   if(button.id==='resume'){await doAction(currentCampaignData?.state==='CREATED'?'start':'resume');return}
   if(button.id==='restartCampaign'){
    const c=currentCampaignData;
-   if(!confirm(`Restart “${c?.name}”? Bbot will use saved supplier Contact Us pages first, without returning to Made-in-China. If needed it will check the saved supplier website; suppliers without a verified saved site need manual attention. The supplier target still applies and protected records count toward it. Existing submitted, possibly submitted, skipped, manual-action and human-verification records remain protected. If automatic sending is enabled, restarting may send inquiries to eligible suppliers without individual approval.`))return;
+   if(!confirm(`Restart “${c?.name}”? Bbot will run supplier discovery again and reset the unsent supplier records and retry counters. Existing submitted, possibly submitted, skipped, and human-verification-required records will be preserved and not retried. If automatic sending is enabled, restarting may send inquiries to eligible suppliers without individual approval.`))return;
    button.disabled=true;
    try{await api(`/api/campaigns/${encodeURIComponent(activeId)}/restart`,{method:'POST'});await refreshDetail()}catch(err){alertMsg(err.message);button.disabled=false}
    return;
@@ -298,7 +298,7 @@ async function refreshDetail(silent=false){
   $('#goToProcessingLog').classList.remove('hidden');
   setTextIfChanged($('#detailCampaignName'),c.name||'');
   setTextIfChanged($('#detailProduct'),c.product||'');
-  setTextIfChanged($('#detailCampaignMeta'),`Campaign ${c.id.slice(0,8)} · Supplier target ${c.target_count} · Discovery limit ${c.discovery_limit??'none'} · ${c.stage||'Idle'}${c.restart_site_only?' · Saved-site restart':c.retry_selection?' · Selected suppliers only':''}${c.worker_active&&c.state==='STOPPED'?' · Worker is finishing; delete and restart will be available when it exits':''}`);
+  setTextIfChanged($('#detailCampaignMeta'),`Campaign ${c.id.slice(0,8)} · Supplier target ${c.target_count} · Discovery limit ${c.discovery_limit??'none'} · ${c.stage||'Idle'}${c.retry_selection?' · Selected suppliers only':''}${c.worker_active&&c.state==='STOPPED'?' · Worker is finishing; delete and restart will be available when it exits':''}`);
   setTextIfChanged($('#metricDiscovered'),`${c.stats.discovered}${c.discovery_limit==null?'':` / ${c.discovery_limit}`}`);
   setTextIfChanged($('#metricProcessed'),c.stats.processed);
   setTextIfChanged($('#metricAttempts'),c.stats.send_attempts??0);

@@ -172,14 +172,6 @@ class SavedSiteRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.args[1] for c in nav.await_args_list],['https://vendor.example/contact'])
         contact.assert_awaited_once(); home.assert_not_awaited()
 
-    async def test_external_contact_page_is_used_when_inquiry_page_is_missing_or_unsafe(self):
-        for inquiry in ('', 'https://evil.example/form'):
-            db.update_supplier(self.ids[0], inquiry_form_url=inquiry, contact_page_url='https://vendor.example/contact-us')
-            async def goto(page,url): page.url=url; return MagicMock(status=200)
-            nav,contact,home=await self.run_direct(goto)
-            self.assertEqual([call.args[1] for call in nav.await_args_list], ['https://vendor.example/contact-us'])
-            contact.assert_awaited_once(); home.assert_not_awaited()
-
     async def test_saved_http_error_and_no_form_fall_back_to_homepage(self):
         for status,outcome in [(404,None),(200,'FORM_NOT_FOUND')]:
             async def goto(page,url): page.url=url; return MagicMock(status=status if url.endswith('/contact') else 200)

@@ -82,7 +82,7 @@ def init_db():
             "region": "TEXT NOT NULL DEFAULT ''", "postal_code": "TEXT NOT NULL DEFAULT ''", "website": "TEXT NOT NULL DEFAULT ''",
             "email_verified": "INTEGER NOT NULL DEFAULT 0", "phone_verified": "INTEGER NOT NULL DEFAULT 0",
             "show_browser": "INTEGER NOT NULL DEFAULT 0", "auto_submit_authorized": "INTEGER NOT NULL DEFAULT 0",
-            "discovery_limit": "INTEGER", "retry_selection": "TEXT", "restart_site_only": "INTEGER NOT NULL DEFAULT 0",
+            "discovery_limit": "INTEGER", "retry_selection": "TEXT",
         }
         for column, definition in campaign_additions.items():
             if column not in campaign_columns:
@@ -196,24 +196,25 @@ def edit_campaign_inquiry(campaign_id: str, target_count: int, inquiry_message: 
 
 
 def restart_campaign(campaign_id: str) -> tuple[bool, int, int]:
-    """Queue bounded unsent work while preserving saved supplier-site evidence."""
+    """Reset unsent supplier work for a terminal campaign without touching attempted sends."""
     with connect() as c:
-        c.execute("BEGIN IMMEDIATE")
-        campaign_row = c.execute("SELECT state,target_count FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
+        campaign_row = c.execute("SELECT state FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         if campaign_row is None or campaign_row["state"] not in ("COMPLETED", "FAILED", "STOPPED"):
             return False, 0, 0
-        retryable = ("DISCOVERED", "PROFILE_OPENED", "CONTACT_PAGE_FOUND", "WEBSITE_FOUND", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE", "FAILED")
-        marks = ','.join('?' for _ in retryable)
-        eligible = f"status IN ({marks}) AND COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts a WHERE a.supplier_id=suppliers.id) AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%' AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%'"
-        rows = c.execute(f"SELECT id FROM suppliers WHERE campaign_id=? AND {eligible} ORDER BY id", (campaign_id, *retryable)).fetchall()
-        protected_count = c.execute(f"SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND NOT ({eligible})", (campaign_id, *retryable)).fetchone()[0]
-        # Preserve the campaign target: previously handled/protected records count
-        # against it, just as they did on an ordinary restart.
-        budget = max(0, campaign_row['target_count'] - protected_count)
-        queued = [row['id'] for row in rows[:budget]]
-        c.execute(f"UPDATE suppliers SET status='DISCOVERED',stage='Campaign restart queued',error='',attempts=0,retry_unobserved=0,processed_at='',updated_at=? WHERE campaign_id=? AND id IN (SELECT value FROM json_each(?)) AND {eligible}", (now(), campaign_id, json.dumps(queued), *retryable))
-        c.execute("UPDATE campaigns SET state='CREATED',retry_selection=?,restart_site_only=1,error='',stage='Saved-site restart queued',updated_at=? WHERE id=?", (json.dumps(queued), now(), campaign_id))
-        return True, len(queued), protected_count
+        protected = ("SUBMITTED", "SUBMISSION_UNCONFIRMED", "HUMAN_VERIFICATION_REQUIRED", "PREPARATION_NEEDS_REVIEW", "MANUAL_ACTION_REQUIRED", "WEBSITE_REVIEW_REQUIRED", "SKIPPED")
+        protected_count = c.execute(
+            "SELECT COUNT(*) FROM suppliers WHERE campaign_id=? AND (status IN (?,?,?,?,?,?,?) OR COALESCE(submission_timestamp,'')!='')",
+            (campaign_id, *protected),
+        ).fetchone()[0]
+        cursor = c.execute(
+            """UPDATE suppliers SET status='DISCOVERED',stage='Campaign restart queued',error='',attempts=0,
+               contact_now_target_url='',website_url='',website_source='',website_evidence='',contact_page_url='',inquiry_form_url='',country='',contact_email='',
+               contact_details='{}',supplier_emails='[]',form_map='{}',processed_at='',updated_at=?
+               WHERE campaign_id=? AND status NOT IN (?,?,?,?,?,?,?) AND COALESCE(submission_timestamp,'')=''""",
+            (now(), campaign_id, *protected),
+        )
+        c.execute("UPDATE campaigns SET state='CREATED',retry_selection=NULL,error='',stage='Restart queued',updated_at=? WHERE id=?", (now(), campaign_id))
+        return True, cursor.rowcount, protected_count
 
 
 def delete_campaign(campaign_id: str) -> bool:

@@ -1262,15 +1262,8 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
     try:
         if _skip_duplicate_website(supplier, campaign_id, website, contact_url): return
         page = await context.new_page()
-        # contact_page_url is usually MIC profile evidence, but older records
-        # may contain an external Contact Us page. Prefer the inquiry form,
-        # then any safe same-site contact page, before using the homepage.
-        candidates = [supplier.get('inquiry_form_url') or '', supplier.get('contact_page_url') or '']
-        saved = next((url for url in candidates if url and _safe_public_url(url)
-                      and not _is_mic(url) and _same_supplier_site(url, host)), '')
-        if candidates[0] and candidates[0] != saved:
-            db.log(campaign_id, 'Saved inquiry URL is unsafe or outside the saved supplier site; checking only safe saved-site pages.', 'RETRY', 'WARNING', sid)
-        if saved:
+        saved = supplier.get('inquiry_form_url') or ''
+        if saved and _safe_public_url(saved) and not _is_mic(saved) and _same_supplier_site(saved, host):
             response = None
             opened = False
             try:
@@ -1294,6 +1287,8 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
                     outcome = await _process_supplier_contact_page(page, supplier, campaign_id, website, contact_url, preserve_existing=True, response_statuses=statuses)
                     if outcome != 'FORM_NOT_FOUND': return
                 db.log(campaign_id, 'Saved contact page unavailable or no form found; checking the saved supplier website.', 'RETRY', 'WARNING', sid)
+        elif saved:
+            db.log(campaign_id, 'Saved contact URL is unsafe or outside the saved supplier site; checking only the saved website.', 'RETRY', 'WARNING', sid)
         try:
             response = await _safe_goto(page, website)
         except Exception as exc:
@@ -1321,7 +1316,7 @@ def _claim_selected_supplier(campaign_id: str, supplier: dict, stage: str) -> bo
         cur = conn.execute("""UPDATE suppliers SET status=?,stage=?,error='',attempts=attempts+1,updated_at=?,
                 retry_unobserved=CASE WHEN ? THEN 1 ELSE 0 END
              WHERE id=? AND campaign_id=? AND status=? AND updated_at=? AND COALESCE(stage,'')=? AND attempts=?
-               AND COALESCE(website_url,'')=? AND COALESCE(website_source,'')=? AND COALESCE(inquiry_form_url,'')=? AND COALESCE(contact_page_url,'')=?
+               AND COALESCE(website_url,'')=? AND COALESCE(website_source,'')=? AND COALESCE(inquiry_form_url,'')=?
                AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=? AND click_state='observed')
                AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%'
                AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%'
@@ -1329,7 +1324,7 @@ def _claim_selected_supplier(campaign_id: str, supplier: dict, stage: str) -> bo
                AND EXISTS (SELECT 1 FROM campaigns WHERE id=? AND state='RUNNING')""",
              ('WEBSITE_FOUND' if stage == 'Opening saved supplier site' else 'PROFILE_OPENED',stage,db.now(),manual,
               sid,campaign_id,supplier['status'],supplier['updated_at'],supplier.get('stage') or '',supplier.get('attempts',0),
-              supplier.get('website_url') or '',supplier.get('website_source') or '',supplier.get('inquiry_form_url') or '',supplier.get('contact_page_url') or '',sid,manual,sid,campaign_id))
+              supplier.get('website_url') or '',supplier.get('website_source') or '',supplier.get('inquiry_form_url') or '',sid,manual,sid,campaign_id))
         if not cur.rowcount: return False
         if manual and supplier.get('submission_timestamp'):
             # Preserve pre-ledger legacy evidence before a new attempt updates the current outcome.
@@ -1353,7 +1348,7 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
         sid = original['id']
         eligible, rejected = select_retry_work(db.suppliers(campaign_id), db.send_attempts(campaign_id), [sid])
         if (not eligible or not _saved_retry_site(eligible[0]) or
-                any(eligible[0].get(key) != original.get(key) for key in ('website_url', 'website_source', 'inquiry_form_url', 'contact_page_url'))):
+                any(eligible[0].get(key) != original.get(key) for key in ('website_url', 'website_source', 'inquiry_form_url'))):
             db.log(campaign_id, f'Selected retry skipped supplier #{sid}: {rejected.get(sid, "saved website changed")}', 'RETRY', 'WARNING', sid)
             continue
         supplier = eligible[0]
@@ -1372,55 +1367,6 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
         finally:
             db.update_supplier(sid, processed_at=db.now())
     return remaining
-
-
-def _remove_restart_pending(campaign_id: str, supplier_id: int):
-    with db.connect() as conn:
-        conn.execute('BEGIN IMMEDIATE')
-        row = conn.execute("SELECT retry_selection FROM campaigns WHERE id=? AND restart_site_only=1", (campaign_id,)).fetchone()
-        if not row: return
-        try: pending = json.loads(row['retry_selection'] or '[]')
-        except (TypeError, ValueError): return
-        if isinstance(pending, list):
-            conn.execute("UPDATE campaigns SET retry_selection=?,updated_at=? WHERE id=? AND restart_site_only=1", (json.dumps([sid for sid in pending if sid != supplier_id]), db.now(), campaign_id))
-
-
-async def _run_site_only_restart(context, campaign_id: str, ids: list[int]):
-    """Use only saved supplier sites. Scope and remaining work survive interruptions."""
-    # Resolve duplicates across the entire durable scope before processing any
-    # supplier. Removing rejected duplicates first also keeps resume safe.
-    chosen, rejected = select_retry_work(db.suppliers(campaign_id), db.send_attempts(campaign_id), ids)
-    for sid, reason in rejected.items():
-        db.log(campaign_id, f'Saved-site restart skipped supplier #{sid}: {reason}', 'RESTART', 'WARNING')
-        _remove_restart_pending(campaign_id, sid)
-    for item in chosen:
-        sid = item['id']
-        if not await _discovery_can_continue(campaign_id): return
-        current = db.get_supplier(sid)
-        # A restart never invokes the selected-manual retry exception. This also
-        # prevents a resumed run from repeating work that became review-only.
-        if not current or current['status'] not in (_RETRYABLE_SUPPLIER_STATUSES - {'SEARCH_CHANGED'}):
-            db.log(campaign_id, f'Saved-site restart skipped supplier #{sid}: record requires review.', 'RESTART', 'WARNING')
-            _remove_restart_pending(campaign_id, sid)
-            continue
-        remaining = await _run_saved_retries(context, campaign_id, [sid])
-        if remaining is None: return
-        if remaining:
-            if not await _discovery_can_continue(campaign_id): return
-            eligible, rejected = select_retry_work(db.suppliers(campaign_id), db.send_attempts(campaign_id), [sid])
-            if eligible and not _saved_retry_site(eligible[0]) and _claim_selected_supplier(campaign_id, eligible[0], 'No saved supplier site'):
-                db.update_supplier(sid, status='MANUAL_ACTION_REQUIRED', stage='Saved supplier site unavailable',
-                                   error='No verified saved supplier website is available. Restart did not return to Made-in-China.', processed_at=db.now())
-                db.log(campaign_id, 'No verified saved supplier website; manual attention required. Made-in-China was not opened.', 'RESTART', 'WARNING', sid)
-            else:
-                db.log(campaign_id, f'Saved-site restart skipped supplier #{sid}: {rejected.get(sid, "record or saved website changed")}', 'RESTART', 'WARNING', sid)
-        _remove_restart_pending(campaign_id, sid)
-
-
-async def _finish_site_only_restart(campaign_id: str):
-    with db.connect() as conn:
-        result = conn.execute("UPDATE campaigns SET state='COMPLETED',retry_selection='[]',stage='Saved-site restart finished',error='',updated_at=? WHERE id=? AND state NOT IN ('STOPPED','PAUSED') AND restart_site_only=1", (db.now(), campaign_id))
-    if result.rowcount: db.log(campaign_id, 'Saved-site campaign restart finished; Made-in-China discovery was not used.', 'COMPLETE')
 
 
 async def _finish_selected_retry(campaign_id: str):
@@ -1442,13 +1388,6 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
             await context.route("**/*", _guard_route)
             await context.route_web_socket("**/*", _block_websocket)
             Path("data").mkdir(parents=True, exist_ok=True)
-            if c.get('restart_site_only'):
-                if not isinstance(selected_supplier_ids, list) or any(type(sid) is not int for sid in selected_supplier_ids):
-                    raise RuntimeError('Saved-site restart scope is invalid; stopped without Made-in-China navigation')
-                await _run_site_only_restart(context, campaign_id, selected_supplier_ids)
-                await context.close(); await browser.close()
-                await _finish_site_only_restart(campaign_id)
-                return
             if selected_supplier_ids is not None:
                 selected_supplier_ids = await _run_saved_retries(context, campaign_id, selected_supplier_ids)
                 if selected_supplier_ids is None:
