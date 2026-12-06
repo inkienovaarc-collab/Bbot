@@ -19,7 +19,13 @@
 /* Keep sidebar controls available while allowing the workspace to reclaim its width. */
 .sidebar{transition:transform .2s ease}
 .main{transition:margin-left .2s ease}
+.topbar{position:sticky;top:0;z-index:3}
 .topbar-start{display:flex;align-items:center;gap:14px}
+.log-navigator{padding:7px 10px;white-space:nowrap}
+#processingLog{scroll-margin-top:80px}
+@media(max-width:900px){.topright .secure{display:none}}
+@media(max-width:760px){.topbar-start>div{display:none}}
+@media(max-width:650px){#processingLog{scroll-margin-top:65px}.topright{gap:8px}}
 .sidebar-toggle{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:6px;background:#fff;color:#43574b;padding:7px 10px;font:600 11px 'DM Sans',sans-serif;cursor:pointer}
 .sidebar-toggle:hover{background:#f1f5f1}
 .sidebar-toggle:focus-visible{outline:2px solid #53916b;outline-offset:2px}

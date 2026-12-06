@@ -149,6 +149,61 @@ class CampaignNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.page.locator('#retrySelectedSuppliers').is_disabled())
         self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
 
+    async def test_sidebar_state_sticky_topbar_and_log_navigation(self):
+        self.campaigns['one']['suppliers']=[{'id':i,'name':f'Supplier {i}','status':'DISCOVERED'} for i in range(1,31)]
+        await self.page.set_viewport_size({'width':1366,'height':768})
+        await self.page.goto('https://fixture.test/?campaign=one')
+        await self.assert_campaign('First campaign')
+        await self.page.locator('#supplierBody tr[data-supplier-id]').nth(29).wait_for(state='attached')
+        toggle=self.page.locator('#sidebarToggle')
+        await toggle.click()
+        self.assertEqual(await toggle.get_attribute('aria-expanded'),'false')
+        self.assertTrue(await self.page.locator('#appSidebar').is_hidden())
+        await self.page.reload()
+        await self.assert_campaign('First campaign')
+        self.assertEqual(await toggle.get_attribute('aria-expanded'),'false')
+        self.assertTrue(await self.page.locator('#appSidebar').is_hidden())
+        await self.page.evaluate('window.scrollTo(0, document.body.scrollHeight / 2)')
+        top=await self.page.locator('.topbar').bounding_box()
+        self.assertAlmostEqual(top['y'],0,delta=1)
+        await toggle.click()
+        self.assertEqual(await toggle.get_attribute('aria-expanded'),'true')
+        self.assertTrue(await self.page.locator('#appSidebar').is_visible())
+        await self.page.locator('#goToProcessingLog').click()
+        self.assertEqual(await self.page.evaluate('document.activeElement.id'),'processingLog')
+        log=await self.page.locator('#processingLog').bounding_box()
+        self.assertGreaterEqual(log['y'],top['height']-1)
+        self.assertLess(log['y'],768)
+        await self.page.reload()
+        await self.assert_campaign('First campaign')
+        self.assertEqual(await toggle.get_attribute('aria-expanded'),'true')
+        self.assertTrue(await self.page.locator('#appSidebar').is_visible())
+        for width in (700,375):
+            await self.page.set_viewport_size({'width':width,'height':700})
+            await self.page.wait_for_timeout(300)  # Allow the sidebar width transition to finish.
+            button_box=await self.page.locator('#goToProcessingLog').bounding_box()
+            self.assertGreaterEqual(button_box['x'],0)
+            self.assertLessEqual(button_box['x']+button_box['width'],width)
+        await self.page.locator('#goToProcessingLog').click()
+        self.assertEqual(await self.page.evaluate('document.activeElement.id'),'processingLog')
+        self.assertAlmostEqual((await self.page.locator('.topbar').bounding_box())['y'],0,delta=1)
+        await toggle.click()
+        self.assertEqual(await toggle.get_attribute('aria-expanded'),'false')
+        await self.page.locator('#navCampaigns').evaluate('(el) => el.click()')
+        await self.page.locator('.campaign-card').first.wait_for()
+        self.assertTrue(await self.page.locator('#goToProcessingLog').is_hidden())
+        self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
+
+    async def test_sidebar_remains_usable_if_storage_is_blocked(self):
+        await self.page.add_init_script("Object.defineProperty(window, 'localStorage', {get(){throw new Error('blocked')}})")
+        await self.page.goto('https://fixture.test/?campaign=one')
+        await self.assert_campaign('First campaign')
+        await self.page.locator('#sidebarToggle').click()
+        self.assertEqual(await self.page.locator('#sidebarToggle').get_attribute('aria-expanded'),'false')
+        await self.page.locator('#sidebarToggle').click()
+        self.assertEqual(await self.page.locator('#sidebarToggle').get_attribute('aria-expanded'),'true')
+        self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
+
     async def test_copy_filtered_list_matches_visible_rows_and_preserves_full_copy(self):
         self.campaigns['one']['suppliers']=[
             {'id':1,'name':'Alpha Works','status':'MANUAL_ACTION_REQUIRED','country':'China','retry_eligible':True},
