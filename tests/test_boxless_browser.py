@@ -141,10 +141,19 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn('Private',str(events))
         finally: await browser.close()
 
+    async def queue_selected_retry(self):
+        from app.main import TASKS, RetrySelection, retry_selected
+        db.set_campaign_state('fixture','STOPPED')
+        with patch('app.main.run_campaign',new_callable=AsyncMock):
+            await retry_selected('fixture',RetrySelection(supplier_ids=[self.sid]))
+            await TASKS['fixture']
+        TASKS.pop('fixture',None)
+
     async def test_selected_retry_detects_and_sends_saved_form_without_mic(self):
         from app.engine import run_campaign
         db.update_supplier(self.sid, status='FAILED', website_source='Made-in-China profile Website link')
         with db.connect() as conn: conn.execute("UPDATE suppliers SET profile_url=? WHERE id=?", ('https://vendor.en.made-in-china.com/', self.sid))
+        await self.queue_selected_retry()
         wrapper=MagicMock(); wrapper.chromium.launch=AsyncMock(side_effect=self.launch); wrapper.stop=AsyncMock()
         factory=MagicMock(); factory.__aenter__=AsyncMock(return_value=wrapper); factory.__aexit__=AsyncMock(return_value=False); factory.start=AsyncMock(return_value=wrapper)
         with patch('app.engine.async_playwright',return_value=factory), \
@@ -157,6 +166,26 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'Exact test inquiry')
         self.assertEqual(db.stats('fixture')['send_attempts'],1)
         self.assertTrue(self.requests)
+        self.assertTrue(all(method=='GET' and url==URL for method,url in self.requests),self.requests)
+
+    async def test_selected_previously_sent_supplier_can_send_one_new_fixture_inquiry(self):
+        from app.engine import run_campaign
+        db.update_supplier(self.sid,status='SUBMITTED',website_source='Made-in-China profile Website link',
+                           submission_timestamp='2026-01-01',submission_confirmation='Bbot Send click completed after required-field checks; delivery not verified.')
+        with db.connect() as conn:
+            conn.execute("UPDATE suppliers SET profile_url=? WHERE id=?",('https://vendor.en.made-in-china.com/',self.sid))
+            conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation) VALUES('fixture',?,'bbot','observed','clicked','2026-01-01',?)",(self.sid,'Bbot Send click completed after required-field checks; delivery not verified.'))
+        before=db.send_attempts('fixture')[self.sid][0]
+        await self.queue_selected_retry()
+        wrapper=MagicMock(); wrapper.chromium.launch=AsyncMock(side_effect=self.launch); wrapper.stop=AsyncMock()
+        factory=MagicMock(); factory.__aenter__=AsyncMock(return_value=wrapper); factory.__aexit__=AsyncMock(return_value=False); factory.start=AsyncMock(return_value=wrapper)
+        with patch('app.engine.async_playwright',return_value=factory), patch('app.engine._guard_route',side_effect=self.route), \
+             patch('app.engine._guard_automatic_route',side_effect=self.route), patch('playwright.async_api.Page.screenshot',new_callable=AsyncMock):
+            await run_campaign('fixture',[self.sid])
+        result=db.get_supplier(self.sid); attempts=db.send_attempts('fixture')[self.sid]
+        self.assertEqual(result['status'],'SUBMITTED',result)
+        self.assertEqual(len(attempts),2); self.assertEqual(attempts[0],before)
+        self.assertEqual(attempts[1]['click_state'],'observed')
         self.assertTrue(all(method=='GET' and url==URL for method,url in self.requests),self.requests)
 
     async def test_failed_scope_logs_saved_and_fresh_locators_without_values(self):
@@ -204,6 +233,7 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
             conn.execute("UPDATE suppliers SET profile_url=? WHERE id=?",('https://vendor.en.made-in-china.com/',self.sid))
             conn.execute("UPDATE campaigns SET retry_selection=? WHERE id='fixture'",(json.dumps([self.sid]),))
             conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation) VALUES('fixture',?,'bbot','uncertain','unconfirmed',?,?)",(self.sid,'2026-01-01T00:00:00Z','Earlier uncertain outcome'))
+        await self.queue_selected_retry()
         wrapper=MagicMock(); wrapper.chromium.launch=AsyncMock(side_effect=self.launch); wrapper.stop=AsyncMock()
         factory=MagicMock(); factory.__aenter__=AsyncMock(return_value=wrapper); factory.__aexit__=AsyncMock(return_value=False); factory.start=AsyncMock(return_value=wrapper)
         with patch('app.engine.async_playwright',return_value=factory), patch('app.engine._guard_route',side_effect=self.route), \

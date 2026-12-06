@@ -854,12 +854,65 @@ class AutomaticSendTests(unittest.TestCase):
         asyncio.run(authorize_auto_submit(legacy['id']))
         self.assertTrue(db.campaign(legacy['id'])['auto_submit_authorized'])
 
+    def install_retry_grant(self):
+        import json
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET retry_selection=? WHERE id='c1'", (json.dumps([self.sid]),))
+            c.execute("UPDATE suppliers SET retry_unobserved=1 WHERE id=?", (self.sid,))
+            c.execute("""INSERT OR REPLACE INTO selected_retry_grants(supplier_id,campaign_id,token,baseline_attempt_id,baseline_timestamp,baseline_confirmation,claimed)
+                SELECT id,campaign_id,'fixture',(SELECT COALESCE(MAX(id),0) FROM send_attempts WHERE supplier_id=s.id),COALESCE(submission_timestamp,''),COALESCE(submission_confirmation,''),1 FROM suppliers s WHERE id=?""", (self.sid,))
+
+    def test_selected_recorded_click_gets_exactly_one_new_attempt(self):
+        with db.connect() as c:
+            c.execute("UPDATE suppliers SET submission_timestamp='2026-01-01',submission_confirmation='Bbot Send click completed earlier' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation) VALUES('c1',?,'bbot','observed','clicked','2026-01-01','earlier evidence')",(self.sid,))
+        before=db.send_attempts('c1')[self.sid][0]; self.install_retry_grant()
+        result=self.run_auto(); self.assertEqual(result['status'],'SUBMITTED')
+        attempts=db.send_attempts('c1')[self.sid]
+        self.assertEqual(len(attempts),2); self.assertEqual(attempts[0],before)
+        self.assertEqual(attempts[1]['click_state'],'observed'); self.button.click.assert_awaited_once()
+        db.update_supplier(self.sid,status='INQUIRY_FORM_FOUND')
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_retry_after_old_click_still_stops_for_captcha(self):
+        with db.connect() as c:
+            c.execute("UPDATE suppliers SET submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','observed','clicked',?)",(self.sid,db.now()))
+        self.install_retry_grant()
+        with patch('app.engine._challenge',new_callable=AsyncMock,return_value=True): result=self.run_auto()
+        self.assertEqual(result['status'],'HUMAN_VERIFICATION_REQUIRED'); self.button.click.assert_not_awaited()
+
+    def test_manual_approval_can_use_unconsumed_grant_after_retry_completed(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+            c.execute("UPDATE suppliers SET submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','observed','clicked',?)",(self.sid,db.now()))
+        self.install_retry_grant()
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='COMPLETED',retry_selection=NULL WHERE id='c1'")
+        prepared=asyncio.run(prepare_one(self.sid)); self.assertEqual(prepared['status'],'PREPARED_FOR_REVIEW')
+        result=asyncio.run(submit_one(self.sid)); self.assertEqual(result['status'],'SUBMITTED')
+        self.assertEqual(len(db.send_attempts('c1')[self.sid]),2); self.button.click.assert_awaited_once()
+
+    def test_manual_approval_stops_if_a_new_attempt_was_recorded_after_preparation(self):
+        with db.connect() as c:
+            c.execute("UPDATE campaigns SET show_browser=1,auto_submit_authorized=0 WHERE id='c1'")
+            c.execute("UPDATE suppliers SET submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','observed','clicked',?)",(self.sid,db.now()))
+        self.install_retry_grant()
+        with db.connect() as c: c.execute("UPDATE campaigns SET state='COMPLETED',retry_selection=NULL WHERE id='c1'")
+        self.assertEqual(asyncio.run(prepare_one(self.sid))['status'],'PREPARED_FOR_REVIEW')
+        with db.connect() as c:
+            c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'manual','observed','clicked',?)",(self.sid,db.now()))
+        asyncio.run(submit_one(self.sid)); self.button.click.assert_not_awaited()
+        self.assertEqual(len(db.send_attempts('c1')[self.sid]),2)
+
     def test_manual_retry_still_blocks_observed_click_added_before_send_claim(self):
         import json
         with db.connect() as c:
             c.execute("UPDATE campaigns SET retry_selection=? WHERE id='c1'",(json.dumps([self.sid]),))
             c.execute("UPDATE suppliers SET retry_unobserved=1,submission_timestamp='2026-01-01' WHERE id=?",(self.sid,))
             c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'bbot','uncertain','unconfirmed',?)",(self.sid,db.now()))
+        self.install_retry_grant()
         async def record_click(**kwargs):
             with db.connect() as c:
                 c.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES('c1',?,'manual','observed','needs_attention',?)",(self.sid,db.now()))

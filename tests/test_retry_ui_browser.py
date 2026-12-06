@@ -13,7 +13,7 @@ class RetryUIBrowserTests(unittest.IsolatedAsyncioTestCase):
     async def test_selection_across_filters_and_retry_payload(self):
         suppliers=[{'id':1,'name':'Alpha','status':'FAILED','retry_eligible':True,'profile_url':'https://one.en.made-in-china.com/'},
                    {'id':2,'name':'Beta','status':'FAILED','retry_eligible':True,'profile_url':'https://two.en.made-in-china.com/'},
-                   {'id':3,'name':'Protected','status':'SUBMITTED','retry_eligible':False,'retry_block_reason':'Click recorded','profile_url':'https://three.en.made-in-china.com/'},
+                   {'id':3,'name':'Already sent','status':'SUBMITTED','retry_eligible':True,'profile_url':'https://three.en.made-in-china.com/'},
                    {'id':4,'name':'Manual supplier','status':'MANUAL_ACTION_REQUIRED','retry_eligible':True,'profile_url':'https://four.en.made-in-china.com/'}]
         c={'id':'c','name':'Campaign','product':'Tyres','target_count':1,'discovery_limit':None,'state':'COMPLETED',
            'created_at':'2026-12-01T00:00:00Z','stage':'Complete','worker_active':False,'submission_authorized':True,
@@ -38,7 +38,11 @@ class RetryUIBrowserTests(unittest.IsolatedAsyncioTestCase):
                     if path=='/api/campaigns/c': return await r.fulfill(json=c)
                     await r.abort()
                 await context.route('**/*',route)
-                page.on('dialog',lambda dialog: asyncio.create_task(dialog.accept()))
+                dialogs=[]
+                def confirm(dialog):
+                    dialogs.append(dialog.message)
+                    asyncio.create_task(dialog.accept())
+                page.on('dialog',confirm)
                 await page.goto('https://fixture.test/')
                 await page.locator('.campaign-card').click()
                 await page.locator('input[name="search"]').fill('Alpha')
@@ -52,11 +56,13 @@ class RetryUIBrowserTests(unittest.IsolatedAsyncioTestCase):
                 await page.locator('tr[data-supplier-id="4"] .select-supplier').check()
                 self.assertIn('3 selected',await page.locator('#retrySelectionCount').inner_text())
                 await page.locator('input[name="search"]').fill('')
-                self.assertIn('3 of 4 visible eligible',await page.locator('#retryVisibilityCount').inner_text())
+                self.assertIn('4 of 4 visible eligible',await page.locator('#retryVisibilityCount').inner_text())
                 self.assertTrue(await page.locator('tr[data-supplier-id="1"] .select-supplier').is_checked())
-                self.assertTrue(await page.locator('tr[data-supplier-id="3"] .select-supplier').is_disabled())
+                await page.locator('tr[data-supplier-id="3"] .select-supplier').check()
+                self.assertIn('4 selected',await page.locator('#retrySelectionCount').inner_text())
                 await page.locator('#retrySelectedSuppliers').click()
                 await page.wait_for_timeout(100)
-                self.assertEqual(payloads,[{'supplier_ids':[1,2,4]}])
+                self.assertEqual(payloads,[{'supplier_ids':[1,2,4,3]}])
+                self.assertIn('Duplicate inquiries are possible',dialogs[-1])
                 self.assertEqual(await page.locator('#metricUnconfirmed').count(),0)
             finally: await browser.close()

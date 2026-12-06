@@ -555,57 +555,42 @@ _PROTECTED_SUPPLIER_STATUSES = {"WEBSITE_REVIEW_REQUIRED", "PREPARED_FOR_REVIEW"
 
 
 
-def _has_observed_click(attempts: list[dict]) -> bool:
-    return any(a.get('click_state') == 'observed' for a in attempts)
+def _retry_grant_token(supplier: dict, *, allow_review: bool = False) -> str | None:
+    """One explicit selection grants at most one new attempt per supplier.
 
-
-def _has_legacy_recorded_click(supplier: dict) -> bool:
-    evidence = (supplier.get('submission_confirmation') or '').casefold()
-    return any(phrase in evidence for phrase in ('bbot send click completed', 'manual send click observed'))
+    Manual review may use its unconsumed grant after the selected worker ends;
+    background/automatic work additionally requires the active durable scope.
+    """
+    if not supplier.get('retry_unobserved'): return None
+    with db.connect() as conn:
+        grant = conn.execute("""SELECT g.token, c.state, c.retry_selection FROM selected_retry_grants g
+            JOIN campaigns c ON c.id=g.campaign_id JOIN suppliers s ON s.id=g.supplier_id
+            WHERE g.supplier_id=? AND g.campaign_id=? AND g.claimed=1
+            AND COALESCE(s.submission_timestamp,'')=g.baseline_timestamp AND COALESCE(s.submission_confirmation,'')=g.baseline_confirmation
+            AND NOT EXISTS (SELECT 1 FROM send_attempts a WHERE a.supplier_id=g.supplier_id AND a.id>g.baseline_attempt_id)""",
+            (supplier['id'], supplier['campaign_id'])).fetchone()
+    if not grant: return None
+    if allow_review: return grant['token']
+    if grant['state'] not in ('RUNNING', 'PAUSED'): return None
+    try: selected = json.loads(grant['retry_selection'] or 'null')
+    except (ValueError, TypeError): return None
+    return grant['token'] if isinstance(selected, list) and supplier['id'] in selected else None
 
 
 def _retry_override_active(supplier: dict) -> bool:
-    """A manual-action exception is valid only within its durable selected run."""
-    if not supplier.get('retry_unobserved') or _has_legacy_recorded_click(supplier): return False
-    campaign = db.campaign(supplier['campaign_id'])
-    if not campaign or campaign.get('state') not in ('RUNNING', 'PAUSED'): return False
-    try: selected = json.loads(campaign.get('retry_selection') or 'null')
-    except (ValueError, TypeError): return False
-    if not isinstance(selected, list) or supplier['id'] not in selected: return False
-    return not _has_observed_click(db.send_attempts(supplier['campaign_id']).get(supplier['id'], []))
-
-
-def selected_retry_reason(supplier: dict, attempts: list[dict]) -> str:
-    """Manual-action rows may retry without a recorded click; other protections remain."""
-    status = supplier.get("status", "")
-    if _has_observed_click(attempts) or _has_legacy_recorded_click(supplier):
-        return "A Send click was recorded; this supplier cannot be retried automatically."
-    manual_exception = status == "MANUAL_ACTION_REQUIRED" or (status in _RETRYABLE_SUPPLIER_STATUSES and _retry_override_active(supplier))
-    if not manual_exception and (supplier.get("submission_timestamp") or attempts or status in ("SUBMITTED", "SUBMISSION_UNCONFIRMED")):
-        return "A send was attempted or observed; inspect it before further outreach."
-    if not manual_exception and status not in _RETRYABLE_SUPPLIER_STATUSES:
-        return "This record is protected or requires human review before retrying."
-    if not _safe_public_url(supplier.get("profile_url", "")) or not _profile_url(supplier.get("profile_url", "")):
-        return "A safely identifiable Made-in-China supplier profile is required."
-    return ""
+    return bool(_retry_grant_token(supplier))
 
 
 def select_retry_work(suppliers: list[dict], attempts: dict, ids: list[int]) -> tuple[list[dict], dict[int, str]]:
-    by_id = {s["id"]:s for s in suppliers}
-    protected_keys = {_profile_key(s["profile_url"]) for s in suppliers
-                      if selected_retry_reason(s, attempts.get(s["id"], []))}
+    by_id = {s["id"]: s for s in suppliers}
     chosen, rejected, seen = [], {}, set()
     for sid in ids:
-        s = by_id.get(sid)
-        if not s:
+        if sid not in by_id:
             rejected[sid] = "Supplier is not part of this campaign."
-            continue
-        key = _profile_key(s["profile_url"])
-        reason = selected_retry_reason(s, attempts.get(sid, []))
-        if not reason and key in protected_keys: reason = "Another protected record has the same supplier identity."
-        if not reason and key in seen: reason = "Another selected supplier has the same supplier identity."
-        if reason: rejected[sid] = reason
-        else: chosen.append(s); seen.add(key)
+        elif sid in seen:
+            rejected[sid] = "Supplier was selected more than once."
+        else:
+            chosen.append(by_id[sid]); seen.add(sid)
     return chosen, rejected
 
 def _choose_supplier_work(existing: list[dict], page_for_profile: dict) -> tuple[list[dict], int]:
@@ -1308,31 +1293,24 @@ async def _retry_saved_site(context, campaign_id: str, supplier: dict):
 
 
 def _claim_selected_supplier(campaign_id: str, supplier: dict, stage: str) -> bool:
-    """Claim atomically; only a selected manual-action row may allow unobserved history."""
+    """Atomically claim only an explicit, still-unused selected retry grant."""
     sid = supplier['id']
-    manual = supplier['status'] == 'MANUAL_ACTION_REQUIRED' or _retry_override_active(supplier)
     with db.connect() as conn:
         conn.execute('BEGIN IMMEDIATE')
-        cur = conn.execute("""UPDATE suppliers SET status=?,stage=?,error='',attempts=attempts+1,updated_at=?,
-                retry_unobserved=CASE WHEN ? THEN 1 ELSE 0 END
+        cur = conn.execute("""UPDATE suppliers SET status=?,stage=?,error='',attempts=attempts+1,updated_at=?,retry_unobserved=1
              WHERE id=? AND campaign_id=? AND status=? AND updated_at=? AND COALESCE(stage,'')=? AND attempts=?
                AND COALESCE(website_url,'')=? AND COALESCE(website_source,'')=? AND COALESCE(inquiry_form_url,'')=?
-               AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=? AND click_state='observed')
-               AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%'
-               AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%'
-               AND (? OR (COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=?)))
-               AND EXISTS (SELECT 1 FROM campaigns WHERE id=? AND state='RUNNING')""",
-             ('WEBSITE_FOUND' if stage == 'Opening saved supplier site' else 'PROFILE_OPENED',stage,db.now(),manual,
+               AND EXISTS (SELECT 1 FROM campaigns c, json_each(c.retry_selection) j, selected_retry_grants g
+                    WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND j.value=suppliers.id
+                    AND g.supplier_id=suppliers.id AND g.campaign_id=c.id
+                    AND COALESCE(suppliers.submission_timestamp,'')=g.baseline_timestamp AND COALESCE(suppliers.submission_confirmation,'')=g.baseline_confirmation
+                    AND NOT EXISTS (SELECT 1 FROM send_attempts a WHERE a.supplier_id=g.supplier_id AND a.id>g.baseline_attempt_id))""",
+             ('WEBSITE_FOUND' if stage == 'Opening saved supplier site' else 'PROFILE_OPENED',stage,db.now(),
               sid,campaign_id,supplier['status'],supplier['updated_at'],supplier.get('stage') or '',supplier.get('attempts',0),
-              supplier.get('website_url') or '',supplier.get('website_source') or '',supplier.get('inquiry_form_url') or '',sid,manual,sid,campaign_id))
-        if not cur.rowcount: return False
-        if manual and supplier.get('submission_timestamp'):
-            # Preserve pre-ledger legacy evidence before a new attempt updates the current outcome.
-            conn.execute("""INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation)
-                SELECT ?,?,'legacy','uncertain','unconfirmed',?,? WHERE NOT EXISTS
-                (SELECT 1 FROM send_attempts WHERE supplier_id=? AND timestamp=? AND confirmation=?)""",
-                (campaign_id,sid,supplier['submission_timestamp'],supplier.get('submission_confirmation') or '',sid,supplier['submission_timestamp'],supplier.get('submission_confirmation') or ''))
-    return True
+              supplier.get('website_url') or '',supplier.get('website_source') or '',supplier.get('inquiry_form_url') or ''))
+        if cur.rowcount:
+            conn.execute("UPDATE selected_retry_grants SET claimed=1 WHERE supplier_id=? AND campaign_id=?", (sid,campaign_id))
+        return bool(cur.rowcount)
 
 
 async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[int] | None:
@@ -1342,7 +1320,12 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
     for sid, reason in rejected.items():
         db.log(campaign_id, f'Selected retry skipped supplier #{sid}: {reason}', 'RETRY', 'WARNING', sid if any(s['id'] == sid for s in existing) else None)
     direct = [s for s in chosen if _saved_retry_site(s)]
-    remaining = [s['id'] for s in chosen if not _saved_retry_site(s)]
+    remaining = []
+    for supplier in chosen:
+        if _saved_retry_site(supplier): continue
+        profile = supplier.get('profile_url') or ''
+        if _safe_public_url(profile) and _profile_url(profile): remaining.append(supplier['id'])
+        else: db.log(campaign_id, f"Selected retry skipped supplier #{supplier['id']}: no safely identifiable supplier profile or verified saved site.", 'RETRY', 'WARNING', supplier['id'])
     for original in direct:
         if not await _discovery_can_continue(campaign_id): return None
         sid = original['id']
@@ -1371,10 +1354,11 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
 
 async def _finish_selected_retry(campaign_id: str):
     with db.connect() as conn:
-        scope = conn.execute("SELECT retry_selection FROM campaigns WHERE id=?", (campaign_id,)).fetchone()
         result = conn.execute("UPDATE campaigns SET state='COMPLETED',retry_selection=NULL,error='',updated_at=? WHERE id=? AND state NOT IN ('STOPPED','PAUSED')", (db.now(), campaign_id))
-        if result.rowcount and scope and scope['retry_selection']:
-            conn.execute("UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=? AND retry_unobserved=1 AND id IN (SELECT value FROM json_each(?))", (campaign_id, scope['retry_selection']))
+        if result.rowcount:
+            conn.execute("""UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=? AND EXISTS
+                (SELECT 1 FROM selected_retry_grants g JOIN send_attempts a ON a.supplier_id=g.supplier_id AND a.id>g.baseline_attempt_id
+                 WHERE g.supplier_id=suppliers.id)""", (campaign_id,))
     if result.rowcount: db.log(campaign_id, 'Selected supplier retry finished.', 'COMPLETE')
 
 
@@ -2073,8 +2057,8 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         restored = meta.get("review_restore_status") or meta.get("detected_status") or "INQUIRY_FORM_FOUND"
         db.update_supplier(supplier_id, status=restored, stage="Review browser session ended; prepare again if eligible")
         s = db.get_supplier(supplier_id)
-    if s.get("submission_timestamp") and not _retry_override_active(s):
-        raise ValueError("An attempted inquiry cannot be prepared automatically or retried")
+    if s.get("submission_timestamp") and not (_retry_override_active(s) or (not automatic and not background and _retry_grant_token(s, allow_review=True))):
+        raise ValueError("An attempted inquiry requires an explicit selected retry before preparation")
     if s["status"] not in ("INQUIRY_FORM_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "MANUAL_ACTION_REQUIRED", "HUMAN_VERIFICATION_REQUIRED"):
         raise ValueError(f"Supplier form is not eligible for preparation (status: {s['status']})")
     c = db.campaign(s["campaign_id"])
@@ -2379,7 +2363,8 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             return db.get_supplier(supplier_id)
         _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
                                            "form":form,"meta":meta,"fields":fields,"prepared_values":prepared_values,
-                                           "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"boxless_verified":boxless_verified}
+                                           "campaign_id":c["id"],"supplier_host":_host(s["website_url"]),"boxless_verified":boxless_verified,
+                                           "retry_grant_token":_retry_grant_token(s, allow_review=not automatic and not background)}
         prepared_status = "PREPARED_FOR_REVIEW"
         prior_status = meta.pop("review_restore_status", None)
         meta["detected_status"] = (prior_status or "FORM_FOUND_NEEDS_REVIEW") if s["status"] == "MANUAL_ACTION_REQUIRED" else s["status"]
@@ -2580,8 +2565,18 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
             # is conservatively unconfirmed and cannot be retried automatically.
             with db.connect() as conn:
                 condition = " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND c.submission_authorized=1 AND c.auto_submit_authorized=1)" if automatic else " AND EXISTS (SELECT 1 FROM campaigns c WHERE c.id=suppliers.campaign_id AND c.submission_authorized=1)"
-                retry_condition = " OR (retry_unobserved=1 AND EXISTS (SELECT 1 FROM campaigns c, json_each(c.retry_selection) j WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND j.value=suppliers.id))" if automatic else ""
-                cur = conn.execute("UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=CASE WHEN COALESCE(submission_timestamp,'')='' THEN ? ELSE submission_timestamp END,stage='Send attempted; outcome not yet known',updated_at=? WHERE id=? AND status='PREPARED_FOR_REVIEW' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=suppliers.id AND click_state='observed') AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%' AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%' AND ((COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=suppliers.id))" + retry_condition + ")" + condition, (db.now(), db.now(), supplier_id))
+                # Existing attempts are permitted only under the one-use grant
+                # bound to this prepared browser. A later ledger entry consumes it.
+                retry_condition = """ OR (retry_unobserved=1 AND EXISTS (SELECT 1 FROM selected_retry_grants g
+                    WHERE g.supplier_id=suppliers.id AND g.campaign_id=suppliers.campaign_id AND g.claimed=1 AND g.token=?
+                    AND COALESCE(suppliers.submission_timestamp,'')=g.baseline_timestamp AND COALESCE(suppliers.submission_confirmation,'')=g.baseline_confirmation
+                    AND NOT EXISTS (SELECT 1 FROM send_attempts a WHERE a.supplier_id=g.supplier_id AND a.id>g.baseline_attempt_id)"""
+                if automatic:
+                    retry_condition += " AND EXISTS (SELECT 1 FROM campaigns c, json_each(c.retry_selection) j WHERE c.id=suppliers.campaign_id AND c.state='RUNNING' AND j.value=suppliers.id)"
+                retry_condition += "))"
+                cur = conn.execute("""UPDATE suppliers SET status='SUBMISSION_UNCONFIRMED',submission_timestamp=CASE WHEN COALESCE(submission_timestamp,'')='' THEN ? ELSE submission_timestamp END,stage='Send attempted; outcome not yet known',updated_at=?
+                    WHERE id=? AND status='PREPARED_FOR_REVIEW' AND ((COALESCE(submission_timestamp,'')='' AND NOT EXISTS (SELECT 1 FROM send_attempts WHERE supplier_id=suppliers.id)
+                    AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%bbot send click completed%' AND lower(COALESCE(submission_confirmation,'')) NOT LIKE '%manual send click observed%')""" + retry_condition + ")" + condition, (db.now(), db.now(), supplier_id, session.get('retry_grant_token')))
                 if cur.rowcount != 1: raise ValueError("Campaign stopped or authorization changed, or supplier was already attempted; no click was made")
                 cur = conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'bbot','uncertain','unconfirmed',?)", (c["id"], supplier_id, db.now()))
                 attempt_id = cur.lastrowid
@@ -2596,9 +2591,10 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
         except Exception as exc:
             current = db.get_supplier(supplier_id)
             if current.get("status") == "SUBMITTED":
-                db.log(c["id"], "A recorded Send click remains protected; no automatic retry will occur.", "SUBMIT", "WARNING", supplier_id)
+                db.log(c["id"], "This attempt will not be clicked again without a new explicit retry selection.", "SUBMIT", "WARNING", supplier_id)
                 await _close_prepared_session(supplier_id)
-            elif clicked or (current.get("submission_timestamp") and not _retry_override_active(current)):
+            elif clicked or (current.get("submission_timestamp") and not _retry_override_active(current)
+                             and not (not automatic and session.get('retry_grant_token') and session.get('retry_grant_token') == _retry_grant_token(current, allow_review=True))):
                 db.update_supplier(supplier_id, status="SUBMISSION_UNCONFIRMED", error=str(exc)[:600], stage="Send outcome requires manual review")
                 db.log(c["id"], f"Post-approval send outcome requires manual review; it will not be retried: {exc}", "SUBMIT", "ERROR", supplier_id)
                 await _close_prepared_session(supplier_id)

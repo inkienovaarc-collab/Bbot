@@ -244,11 +244,27 @@ async def retry_selected(cid: str, payload: RetrySelection):
     # No await between checks, durable scope and worker launch. The scope is
     # retained over crashes/stops, so Resume cannot accidentally process others.
     with db.connect() as conn:
-        # A new selection must not inherit an interrupted run's manual-action exception.
-        conn.execute("UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=? AND retry_unobserved=1 AND id IN (SELECT value FROM json_each(?))", (cid, json.dumps(ids)))
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM selected_retry_grants WHERE campaign_id=?", (cid,))
+        conn.execute("UPDATE suppliers SET retry_unobserved=0 WHERE campaign_id=?", (cid,))
+        for sid in ids:
+            supplier = db.rowdict(conn.execute("SELECT * FROM suppliers WHERE id=? AND campaign_id=?", (sid,cid)).fetchone())
+            if not supplier: raise HTTPException(409, "A selected supplier no longer exists; nothing was queued.")
+            # Materialize pre-ledger evidence before a retry can update the
+            # current outcome. Never infer a click from an ambiguous record.
+            if supplier.get('submission_timestamp'):
+                confirmation = supplier.get('submission_confirmation') or ''
+                observed = any(x in confirmation.casefold() for x in ('bbot send click completed', 'manual send click observed'))
+                conn.execute("""INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp,confirmation)
+                    SELECT ?,?,'legacy',?,?,?,? WHERE NOT EXISTS
+                    (SELECT 1 FROM send_attempts WHERE supplier_id=? AND ((? != '' AND confirmation=?) OR (? = '' AND timestamp=?)))""",
+                    (cid,sid,'observed' if observed else 'uncertain','clicked' if observed else 'unconfirmed',supplier['submission_timestamp'],confirmation,
+                     sid,confirmation,confirmation,confirmation,supplier['submission_timestamp']))
+            conn.execute("""INSERT INTO selected_retry_grants(supplier_id,campaign_id,token,baseline_attempt_id,baseline_timestamp,baseline_confirmation)
+                VALUES(?,?,?,(SELECT COALESCE(MAX(id),0) FROM send_attempts WHERE supplier_id=?),?,?)""", (sid,cid,uuid.uuid4().hex,sid,supplier.get('submission_timestamp') or '',supplier.get('submission_confirmation') or ''))
         conn.execute("UPDATE campaigns SET retry_selection=?,state='RUNNING',error='',stage='Selected retry queued',updated_at=? WHERE id=?", (json.dumps(ids), db.now(), cid))
     TASKS[cid] = asyncio.create_task(run_campaign(cid, ids), name=f"bbot-selected-{cid}")
-    db.log(cid, f"Selected retry queued for {len(selected)} supplier(s) only. Recorded Send clicks remain protected. Manual-action rows without a recorded click may retry even with uncertain history; duplicate inquiries are possible. Automatic sending follows campaign authorization.", "RETRY", "WARNING")
+    db.log(cid, f"Selected retry queued for {len(selected)} supplier(s) only. Previously sent and uncertain inquiries can be retried; duplicate inquiries are possible. Automatic sending follows campaign authorization.", "RETRY", "WARNING")
     return {"state":"RUNNING", "selected_suppliers": ids}
 
 

@@ -64,6 +64,13 @@ def init_db():
           actor TEXT NOT NULL, click_state TEXT NOT NULL, outcome TEXT NOT NULL DEFAULT 'unconfirmed',
           timestamp TEXT NOT NULL, confirmation TEXT NOT NULL DEFAULT ''
         );
+        CREATE TABLE IF NOT EXISTS selected_retry_grants (
+          supplier_id INTEGER PRIMARY KEY REFERENCES suppliers(id) ON DELETE CASCADE,
+          campaign_id TEXT NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
+          token TEXT NOT NULL, baseline_attempt_id INTEGER NOT NULL DEFAULT 0,
+          baseline_timestamp TEXT NOT NULL DEFAULT '', baseline_confirmation TEXT NOT NULL DEFAULT '',
+          claimed INTEGER NOT NULL DEFAULT 0
+        );
         CREATE INDEX IF NOT EXISTS idx_send_attempts_campaign ON send_attempts(campaign_id, supplier_id, id);
         CREATE INDEX IF NOT EXISTS idx_suppliers_campaign ON suppliers(campaign_id);
         CREATE INDEX IF NOT EXISTS idx_events_campaign ON events(campaign_id, id);
@@ -87,6 +94,10 @@ def init_db():
         for column, definition in campaign_additions.items():
             if column not in campaign_columns:
                 c.execute(f"ALTER TABLE campaigns ADD COLUMN {column} {definition}")
+        grant_columns = {row[1] for row in c.execute("PRAGMA table_info(selected_retry_grants)")}
+        for column in ("baseline_timestamp", "baseline_confirmation"):
+            if column not in grant_columns:
+                c.execute(f"ALTER TABLE selected_retry_grants ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         supplier_columns = {row[1] for row in c.execute("PRAGMA table_info(suppliers)")}
         if "supplier_emails" not in supplier_columns:
             c.execute("ALTER TABLE suppliers ADD COLUMN supplier_emails TEXT NOT NULL DEFAULT '[]'")
