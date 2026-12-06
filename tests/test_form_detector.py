@@ -159,10 +159,24 @@ class FormDetectorTests(unittest.TestCase):
     def test_unverified_campaign_email_is_never_prepared_into_supplier_field(self):
         url = "https://vendor.example/contact"
         campaign_data = campaign(); campaign_data["email_verified"] = False
-        result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, _FakeFrame(url, [snapshot_with(contact_candidate(url))])), campaign_data))
+        candidate = contact_candidate(url)
+        next(f for f in candidate["fields"] if f.get("type") == "email")["labels"] = ["Email"]
+        result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, _FakeFrame(url, [snapshot_with(candidate)])), campaign_data))
         self.assertEqual(result["fields"]["email"]["value"], "")
         self.assertIn("not marked verified", result["fields"]["email"]["value_reason"])
-        self.assertIn("email", result["fields"]["__form__"]["missing_fields"])
+        self.assertNotIn("email", result["fields"]["__form__"]["missing_fields"])
+        self.assertEqual(result["status"], "INQUIRY_FORM_FOUND")
+
+    def test_required_marker_blocks_unverified_email(self):
+        url = "https://vendor.example/contact"
+        candidate = contact_candidate(url)
+        email = next(f for f in candidate["fields"] if f.get("type") == "email")
+        email["labels"] = ["Email *"]
+        data = campaign(); data["email_verified"] = False
+        result = asyncio.run(InquiryFormDetector(timeout_seconds=1).detect(_FakePage(url, _FakeFrame(url, [snapshot_with(candidate)])), data))
+        self.assertEqual(result["status"], "FORM_FOUND_FIELD_MAPPING_INCOMPLETE")
+        self.assertTrue(result["fields"]["email"]["required"])
+        self.assertIn("Email *", result["fields"]["__form__"]["required_unmapped_fields"])
 
     def test_unconventional_js_form_requires_stable_scope(self):
         url = "https://vendor.example/contact"

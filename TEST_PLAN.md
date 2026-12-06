@@ -51,3 +51,7 @@ For each row record date, campaign ID, test destination, result, evidence, and p
 ## Known limitations
 
 Supplier discovery, field mapping, success-text detection, and form behavior are heuristic. A site may show a confirmation in an unrecognized form, so an actual submission can remain unconfirmed. A site could also display misleading success text; independently check the controlled receiver. Live browser behavior and supplier websites were not tested in the development sandbox.
+
+## Optional and required supplier fields
+
+Offline mocked-browser tests cover optional unverified email, clearing partial optional fills, exact dropdown matching, live required/invalid signals, a button enabled after filling, and post-click validation without retry. Before live use, test only on an authorized controlled form with dynamic native/ARIA/label requirements, visible validation, blank/default dropdowns, CAPTCHA, and server-only errors. Confirm that no unverified contact details or invented values are sent and that every uncertain attempt stays unconfirmed. These heuristics cannot detect every custom validation scheme.

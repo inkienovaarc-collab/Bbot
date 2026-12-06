@@ -347,7 +347,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         self.assertEqual(refreshed["message"]["value"], "Use my exact message.")
         self.assertEqual(refreshed["email"]["value"], "")
         self.assertEqual(refreshed["phone"]["value"], "")
-        self.assertEqual(refreshed["__form__"]["missing_fields"], ["email"])
+        self.assertEqual(refreshed["__form__"]["missing_fields"], [])
         self.assertEqual(refreshed["quantity"]["value"], "")
         self.assertEqual(refreshed["subject"]["value"], "")
 
@@ -445,6 +445,7 @@ Unlabeled marketing copy that must not be treated as contact data."""
         page = MagicMock()
         page.url = frame.url
         page.frames = [frame]
+        page.wait_for_timeout = AsyncMock()
         page.is_closed.return_value = False
         page.locator.return_value.inner_text = AsyncMock(return_value="Contact us")
         context = MagicMock()

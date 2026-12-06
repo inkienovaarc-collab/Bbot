@@ -187,8 +187,11 @@ def _refresh_saved_form_values(fields: dict, campaign: dict) -> dict:
         if role in fields:
             fields[role]["value"] = ""
             fields[role]["value_reason"] = reason
-    meta["missing_fields"] = [role for role in ("email", "message") if not fields.get(role, {}).get("value")]
-    required_unmapped = list(meta.get("required_unmapped_fields") or [])
+    meta["missing_fields"] = ["message"] if not fields.get("message", {}).get("value") else []
+    mapped_labels = {info.get("label") or role for role, info in fields.items() if not role.startswith("__") and isinstance(info, dict)}
+    unclassified_labels = {info.get("label") for info in (meta.get("unclassified_fields") or [])}
+    required_unmapped = [label for label in (meta.get("required_unmapped_fields") or [])
+                         if label not in mapped_labels or label in unclassified_labels]
     for role, info in fields.items():
         if role.startswith("__") or not info.get("required") or info.get("value"): continue
         label = info.get("label") or role
@@ -1399,34 +1402,73 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
             raise RuntimeError("The form action changed since detection; preparation stopped for destination review")
         prepared_values = {}
         errors = []
+        blanks = []
         for role, info in fields.items():
             if role.startswith("__") or not info.get("selector"): continue
             value = info.get("value", "")
-            if not value:
-                prepared_values[role] = ""
-                continue
             locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
+            required = bool(info.get("required")) or role == "message"
+            is_select = info.get("tag") == "select" or info.get("type") in ("select", "select-one")
             try:
-                if not await locator.count() or not await locator.is_visible() or not await locator.is_enabled():
-                    errors.append(f"{role}: mapped control is not currently visible and enabled")
+                exists = bool(await locator.count())
+                if not exists:
+                    if required: raise RuntimeError("mapped control is no longer present")
+                    info["value"] = ""
+                    info["value_reason"] = "Optional control was not present."
+                    blanks.append(f"{info.get('label') or role}: {info['value_reason']}")
                     continue
-                if info.get("tag") == "select" or info.get("type") in ("select", "select-one"):
-                    # Never guess a category. An exact option label is required.
+                if not value:
+                    # Do not leave a site's prefilled value (especially an unverified
+                    # email) in a mapped field. A select needs a real empty option.
+                    current = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                    if current:
+                        if is_select: await locator.select_option(value="", timeout=3000)
+                        else: await locator.fill("", timeout=3000)
+                    current = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                    if current: raise RuntimeError("could not leave the field blank")
+                    prepared_values[role] = ""
+                    if not required:
+                        info["value_reason"] = info.get("value_reason") or "No campaign value was available."
+                        blanks.append(f"{info.get('label') or role}: {info['value_reason']}")
+                    continue
+                if not await locator.is_visible() or not await locator.is_enabled():
+                    raise RuntimeError("mapped control is not currently visible and enabled")
+                if is_select:
+                    # Exact label only; no guessed dropdown choices.
                     await locator.select_option(label=value, timeout=3000)
                     labels = await locator.locator("option:checked").all_text_contents()
                     live_value = await locator.input_value(timeout=2000)
                     if len(labels) != 1 or labels[0].strip() != value:
-                        errors.append(f"{role}: selected option did not match the campaign value")
-                        continue
+                        raise RuntimeError("selected option did not exactly match the campaign value")
                 else:
                     await locator.fill(value, timeout=3000)
                     live_value = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea") else await locator.inner_text(timeout=2000)
-                    if live_value != value:
-                        errors.append(f"{role}: live field did not match the campaign value")
-                        continue
+                    if live_value != value: raise RuntimeError("live field did not match the campaign value")
                 prepared_values[role] = live_value
             except Exception as exc:
-                errors.append(f"{role}: could not fill the mapped control ({type(exc).__name__})")
+                if required:
+                    errors.append(f"{role}: could not prepare required field ({type(exc).__name__}: {exc})")
+                    continue
+                # A failed optional fill may have partially changed the field. Only
+                # continue after confirming it is actually blank.
+                try:
+                    remaining = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                    if remaining:
+                        if is_select: await locator.select_option(value="", timeout=3000)
+                        else: await locator.fill("", timeout=3000)
+                        remaining = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
+                    if remaining: raise RuntimeError("field is not blank")
+                    info["value"] = ""
+                    info["value_reason"] = f"Optional field could not be confidently filled ({type(exc).__name__}); left blank."
+                    prepared_values[role] = ""
+                    blanks.append(f"{info.get('label') or role}: {info['value_reason']}")
+                except Exception:
+                    errors.append(f"{role}: optional field could not be safely cleared after a fill failure")
+        blanks.extend(f"{f.get('label') or 'Unclassified field'}: Unmapped; no campaign value was filled."
+                      for f in meta.get("unclassified_fields", []) if not f.get("required"))
+        meta["optional_blanks"] = blanks
+        # Give dependent controls and client-side validation a chance to update.
+        await page.wait_for_timeout(500)
         if await _challenge(page): raise RuntimeError("Human verification appeared during preparation; stopped for a person")
         if errors: raise RuntimeError("Some confidently mapped fields could not be verified: " + "; ".join(errors[:8]))
         _PREPARED_SESSIONS[supplier_id] = {"playwright":pw,"browser":browser,"context":context,"page":page,"frame":frame,
@@ -1435,6 +1477,10 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         prepared_status = "PREPARED_FOR_REVIEW"
         meta.pop("review_restore_status", None)
         meta["detected_status"] = "INQUIRY_FORM_FOUND" if s["status"] == "MANUAL_ACTION_REQUIRED" else s["status"]
+        # The detector may have observed a button disabled before filling.
+        if meta.get("submit_button_selector") and int(meta.get("submit_button_index", -1)) >= 0:
+            button = form.locator(meta["submit_button_selector"]).nth(int(meta["submit_button_index"]))
+            meta["submit_button_enabled"] = bool(await button.count() and await button.is_visible() and await button.is_enabled())
         meta["prepared_at"] = db.now()
         meta["prepared_values"] = prepared_values
         stage = "Prepared for authorized automatic validation" if automatic else "Prepared in visible browser; stays open until you close it or approve sending"
@@ -1458,10 +1504,50 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False):
         if pw:
             try: await pw.stop()
             except Exception: pass
-        db.update_supplier(supplier_id, status=status, error=str(exc)[:600], stage="Preparation stopped; review browser is unavailable")
+        db.update_supplier(supplier_id, form_map=fields, status=status, error=str(exc)[:600], stage="Preparation stopped; review browser is unavailable")
         db.log(c["id"], f"Form preparation stopped: {exc}", "PREPARE", "WARNING", supplier_id)
         raise
 
+
+
+async def _live_form_issues(form, fields: dict) -> list[str]:
+    """Inspect live visible required/validation signals without triggering submit.
+
+    This is deliberately conservative: an unmapped non-empty dropdown may be a
+    website default rather than the buyer's choice and must not be guessed.
+    """
+    mappings = [{"selector": f["selector"], "index": int(f.get("index", 0))}
+                for role, f in fields.items() if not role.startswith("__") and f.get("selector")]
+    return await form.evaluate(r"""(root, mappings) => {
+        const visible = e => { const s=getComputedStyle(e), r=e.getBoundingClientRect();
+            return e.isConnected && s.display!=='none' && s.visibility!=='hidden' && Number(s.opacity)!==0 && r.width>1 && r.height>1; };
+        const text = e => (e.innerText || e.textContent || '').replace(/\s+/g,' ').trim();
+        const label = e => [...(e.labels || [])].map(text).join(' ') || e.getAttribute('aria-label') || e.name || e.id || e.tagName.toLowerCase();
+        const requiredMarker = e => [...(e.labels || [])].filter(visible).some(l => /(^\s*\*|\*\s*$|\(\s*(?:\*|required)\s*\)|\brequired\b)/i.test(text(l)));
+        const issues = [];
+        const deep = (node, selector) => {
+            const result = [...node.querySelectorAll(selector)];
+            for (const child of node.querySelectorAll('*')) if (child.shadowRoot) result.push(...deep(child.shadowRoot, selector));
+            return result;
+        };
+        // Resolve saved scope indexes only in the light DOM; shadow controls
+        // remain conservatively unmapped if their identity cannot be proven.
+        const mapped = new Set(mappings.map(x => root.querySelectorAll(x.selector)[x.index]).filter(Boolean));
+        for (const e of deep(root, 'input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="reset"]),textarea,select,[contenteditable="true"],[role="textbox"]')) {
+            if (!visible(e) || e.disabled || e.getAttribute('aria-disabled')==='true') continue;
+            const type=(e.type || '').toLowerCase();
+            const empty = type==='radio' && e.name ? !deep(root, 'input[type="radio"]').some(r => r.name===e.name && r.checked) : type==='checkbox' || type==='radio' ? !e.checked : !(e.value ?? e.textContent ?? '').trim();
+            const required=e.required || e.getAttribute('aria-required')==='true' || requiredMarker(e);
+            if (required && empty) issues.push('Required field is empty: '+label(e));
+            else if (e.matches(':invalid') || e.getAttribute('aria-invalid')==='true') issues.push('Invalid field: '+label(e));
+            const hasValue = type==='checkbox' || type==='radio' ? e.checked : !!(e.value ?? e.textContent ?? '').trim();
+            if (!mapped.has(e) && hasValue) issues.push('Unmapped field has a value that was not chosen by the campaign: '+label(e));
+        }
+        for (const e of deep(root, '[role="alert"], [aria-live="assertive"], .error, .field-error, .validation-error, .invalid-feedback')) {
+            if (visible(e) && text(e)) issues.push('Visible validation message: '+text(e).slice(0,200));
+        }
+        return [...new Set(issues)].slice(0,20);
+    }""", mappings)
 
 async def submit_one(supplier_id: int, *, automatic: bool = False):
     """Recheck a prepared form, claim and click at most once, and never auto-retry."""
@@ -1504,18 +1590,31 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                 if role.startswith("__") or not info.get("selector"): continue
                 expected = session["prepared_values"].get(role, "")
                 locator = form.locator(info["selector"]).nth(int(info.get("index", 0)))
-                if not await locator.count() or not await locator.is_visible():
-                    if info.get("required"): raise RuntimeError(f"Required {role} field is no longer visible")
+                if not await locator.count():
+                    if info.get("required") or role == "message" or expected:
+                        raise RuntimeError(f"Prepared {role} field is no longer present")
                     continue
+                if not await locator.is_visible() and (info.get("required") or role == "message" or expected):
+                    raise RuntimeError(f"Prepared {role} field is no longer visible")
                 try:
                     value = await locator.input_value(timeout=2000) if info.get("tag") in ("input", "textarea", "select") else await locator.inner_text(timeout=2000)
-                except Exception: value = ""
+                except Exception as exc: raise RuntimeError(f"Cannot verify the live {role} field") from exc
                 if value != expected: raise RuntimeError(f"The reviewed {role} field changed after preparation; review again before sending")
+                if (info.get("tag") == "select" or info.get("type") in ("select", "select-one")) and expected:
+                    labels = await locator.locator("option:checked").all_text_contents()
+                    if len(labels) != 1 or labels[0].strip() != info.get("value"):
+                        raise RuntimeError(f"The reviewed {role} dropdown label changed after preparation")
             invalid = form.locator(":invalid")
             if await invalid.count(): raise RuntimeError(f"The live form still has {await invalid.count()} required or invalid fields; nothing was sent")
-            if not fields.get("email", {}).get("value") or not c.get("email_verified"):
-                raise RuntimeError("A verified sourcing-company reply email is required before sending")
-            if not meta.get("submit_supported") or not meta.get("submit_button_enabled"):
+            if not fields.get("message", {}).get("value") or session["prepared_values"].get("message") != build_inquiry_message(c):
+                raise RuntimeError("The exact campaign inquiry message is missing or changed")
+            if fields.get("email", {}).get("value") and not c.get("email_verified"):
+                raise RuntimeError("The reply email is no longer verified")
+            if fields.get("phone", {}).get("value") and not c.get("phone_verified"):
+                raise RuntimeError("The phone is no longer verified")
+            live_issues = await _live_form_issues(form, fields)
+            if live_issues: raise RuntimeError("Live form needs attention: " + "; ".join(live_issues[:8]))
+            if not meta.get("submit_supported"):
                 raise RuntimeError("No supported, enabled inquiry submit control was validated")
             target_label = (meta.get("submit_label") or "").strip().casefold()
             button_selector = meta.get("submit_button_selector") or ""
@@ -1553,8 +1652,20 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
             text = (await page.locator("body").inner_text(timeout=3000)).lower()
             markers = ("your inquiry has been successfully submitted", "your message has been successfully submitted", "inquiry has been sent", "message has been sent", "thank you for your inquiry", "thank you for your message")
             marker = next((item for item in markers if item in text and item not in before_text), "")
-            success = bool(marker)
-            confirmation = f"New visible supplier-site confirmation: {marker}" if success else "One submit click was attempted but no new unambiguous success indicator was observed; delivery remains unconfirmed. Do not retry."
+            revealed = []
+            challenge_after = False
+            try:
+                revealed = await _live_form_issues(form, fields)
+            except Exception:
+                pass  # Navigation can remove the form after a click.
+            try:
+                challenge_after = await _challenge(page)
+            except Exception:
+                pass
+            success = bool(marker) and not revealed and not challenge_after
+            confirmation = f"New visible supplier-site confirmation: {marker}" if success else "One submit click was attempted but the outcome remains unconfirmed. Do not retry."
+            if revealed: confirmation += " Visible form issues after the click: " + "; ".join(revealed[:8])
+            if challenge_after: confirmation += " Human verification appeared after the click."
             if success:
                 try:
                     Path("data").mkdir(parents=True, exist_ok=True)

@@ -52,6 +52,8 @@ class AutomaticSendTests(unittest.TestCase):
         invalid = MagicMock(); invalid.count = AsyncMock(return_value=0)
         form = MagicMock()
         form.count = AsyncMock(return_value=1); form.is_visible = AsyncMock(return_value=True); form.get_attribute = AsyncMock(return_value='/contact')
+        form.evaluate = AsyncMock(return_value=[])
+        self.form = form; self.invalid = invalid
         def form_locator(selector):
             if selector == ':invalid': return invalid
             wrapper = MagicMock(); wrapper.nth.return_value = {'#email':self.email,'#message':self.message,'button':self.button}[selector]
@@ -127,6 +129,122 @@ class AutomaticSendTests(unittest.TestCase):
         self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
         self.assertFalse(result.get('submission_timestamp'))
         self.button.click.assert_not_awaited()
+
+    def test_optional_unverified_email_is_cleared_and_send_allowed(self):
+        with db.connect() as c: c.execute("UPDATE campaigns SET email_verified=0 WHERE id='c1'")
+        fields = db.get_supplier(self.sid)['form_map']; fields['email']['required'] = False
+        db.update_supplier(self.sid, form_map=fields)
+        self.values['email'] = 'prefilled@example.org'
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMITTED')
+        self.assertEqual(self.values['email'], '')
+        self.assertIn('not marked verified', result['form_map']['email']['value_reason'])
+        self.assertTrue(result['form_map']['__form__']['optional_blanks'])
+        self.button.click.assert_awaited_once()
+
+    def test_optional_fill_failure_cleared_and_recorded(self):
+        fields = db.get_supplier(self.sid)['form_map']; fields['email']['required'] = False
+        db.update_supplier(self.sid, form_map=fields)
+        async def fill(value, **kw):
+            if value: self.values['email'] = 'partial'; raise RuntimeError('failed')
+            self.values['email'] = ''
+        self.email.fill = AsyncMock(side_effect=fill)
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMITTED')
+        self.assertEqual(self.values['email'], '')
+        self.assertIn('left blank', result['form_map']['email']['value_reason'])
+        self.button.click.assert_awaited_once()
+
+    def test_optional_failure_that_cannot_be_cleared_blocks(self):
+        fields = db.get_supplier(self.sid)['form_map']; fields['email']['required'] = False
+        db.update_supplier(self.sid, form_map=fields)
+        self.values['email'] = 'prefilled'
+        self.email.fill = AsyncMock(side_effect=RuntimeError('cannot fill or clear'))
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
+
+    def test_disabled_optional_field_already_blank_does_not_block(self):
+        fields = db.get_supplier(self.sid)['form_map']; fields['email']['required'] = False
+        db.update_supplier(self.sid, form_map=fields)
+        self.email.is_enabled = AsyncMock(return_value=False)
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMITTED')
+        self.assertIn('left blank', result['form_map']['email']['value_reason'])
+        self.email.fill.assert_not_awaited()
+
+    def test_unverified_legacy_phone_is_never_filled(self):
+        fields = db.get_supplier(self.sid)['form_map']
+        fields['phone'] = {'selector':'#phone','index':0,'tag':'input','type':'tel','value':'old','required':False}
+        db.update_supplier(self.sid, form_map=fields)
+        phone = MagicMock(); phone.count = AsyncMock(return_value=1); phone.is_visible = AsyncMock(return_value=True)
+        phone.input_value = AsyncMock(return_value=''); phone.fill = AsyncMock()
+        prior = self.form.locator.side_effect
+        def locate(selector):
+            if selector != '#phone': return prior(selector)
+            wrapper = MagicMock(); wrapper.nth.return_value = phone
+            return wrapper
+        self.form.locator.side_effect = locate
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMITTED')
+        phone.fill.assert_not_awaited()
+        self.assertEqual(result['form_map']['phone']['value'], '')
+
+    def test_dynamic_required_or_visible_errors_stop_before_click(self):
+        self.form.evaluate = AsyncMock(return_value=['Required field is empty: Product'])
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.assertIn('Required field is empty', result['error'])
+        self.button.click.assert_not_awaited()
+
+    def test_native_invalid_stops_before_click(self):
+        self.invalid.count = AsyncMock(return_value=1)
+        self.assertEqual(self.run_auto()['status'], 'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
+
+    def test_new_post_click_validation_is_reported_without_retry(self):
+        self.body.inner_text = AsyncMock(side_effect=['Contact us', 'Please correct the form'])
+        self.form.evaluate = AsyncMock(side_effect=[[], ['Visible validation message: Missing product']])
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMISSION_UNCONFIRMED')
+        self.assertIn('Missing product', result['submission_confirmation'])
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_dropdown_mismatch_is_cleared_not_guessed(self):
+        fields = db.get_supplier(self.sid)['form_map']
+        fields['email'].update(tag='select', type='select', required=False)
+        db.update_supplier(self.sid, form_map=fields)
+        async def select_option(**kw):
+            if 'label' in kw: self.values['email'] = 'wrong'
+            else: self.values['email'] = ''
+        self.email.select_option = AsyncMock(side_effect=select_option)
+        self.email.locator.return_value.all_text_contents = AsyncMock(return_value=['different label'])
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMITTED')
+        self.assertEqual(self.values['email'], '')
+        self.email.select_option.assert_any_await(label='buyer@example.org', timeout=3000)
+        self.email.select_option.assert_any_await(value='', timeout=3000)
+
+    def test_required_dropdown_mismatch_never_sends(self):
+        fields = db.get_supplier(self.sid)['form_map']; fields['email'].update(tag='select', type='select')
+        db.update_supplier(self.sid, form_map=fields)
+        self.email.select_option = AsyncMock(side_effect=RuntimeError('no exact option'))
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'MANUAL_ACTION_REQUIRED')
+        self.button.click.assert_not_awaited()
+
+    def test_post_click_errors_override_confirmation_marker(self):
+        self.form.evaluate = AsyncMock(side_effect=[[], ['Visible validation message: Required product']])
+        result = self.run_auto()
+        self.assertEqual(result['status'], 'SUBMISSION_UNCONFIRMED')
+        self.assertIn('Required product', result['submission_confirmation'])
+        self.run_auto(); self.button.click.assert_awaited_once()
+
+    def test_button_disabled_at_detection_can_enable_after_fill(self):
+        fields = db.get_supplier(self.sid)['form_map']; fields['__form__']['submit_button_enabled'] = False
+        db.update_supplier(self.sid, form_map=fields)
+        self.assertEqual(self.run_auto()['status'], 'SUBMITTED')
+        self.button.click.assert_awaited_once()
 
     def test_unsafe_destination_never_clicks(self):
         supplier = db.get_supplier(self.sid); fields = supplier['form_map']; fields['__form__']['destination_safe_public_http'] = False

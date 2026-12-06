@@ -230,6 +230,13 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
 
 
+def _field_required(field: dict) -> bool:
+    """Use explicit HTML/ARIA requirements or a field-specific required marker."""
+    if field.get("required"): return True
+    hints = [*(field.get("labels") or []), field.get("placeholder", ""), field.get("aria_label", "")]
+    return any(re.search(r"(?:^\s*\*|\*\s*$|\(\s*(?:\*|required)\s*\)|\brequired\b)", str(h or ""), re.I) for h in hints)
+
+
 def classify_field(field: dict, candidate_context: str = "", group_roles: set[str] | None = None) -> tuple[str | None, str]:
     """Return (role, source); uses explicit semantics first, then safe structure."""
     tag = _normalize(field.get("tag"))
@@ -279,6 +286,7 @@ def score_candidate(candidate: dict, page_context: str = "") -> dict:
     for field in fields:
         role, source = classify_field(field, context, preliminary)
         item = dict(field)
+        item["required"] = _field_required(field)
         item["role"] = role or "unclassified"
         item["classification_source"] = source
         classified.append(item)
@@ -410,7 +418,7 @@ class InquiryFormDetector:
                     observed_candidates.append(item)
             candidates = [c for c in candidates if not c.get("unrelated_only")]
             best = max(candidates, key=lambda c: c["score"], default=None)
-            if best and best["score"] >= 80 and best.get("submit_button_enabled") and best.get("submit_supported") and {"email", "message"}.issubset(best["mapped_fields"]):
+            if best and best["score"] >= 80 and best.get("submit_button_enabled") and best.get("submit_supported") and "message" in best["mapped_fields"]:
                 break
             elapsed = asyncio.get_running_loop().time() - started
             if elapsed >= self.timeout_seconds: break
@@ -472,7 +480,9 @@ class InquiryFormDetector:
             "postal_code": (campaign.get("postal_code") or "").strip(), "website": (campaign.get("website") or "").strip(),
         }
         values["message"] = build_inquiry_message(campaign)
-        missing = [key for key in ("email", "message") if key not in mapped or not values.get(key)]
+        # The exact inquiry message is essential. Reply email is only required
+        # when the supplier's own form marks its email field as required.
+        missing = ["message"] if "message" not in mapped or not values.get("message") else []
         required_unmapped = []
         for field in best.get("fields", []):
             label = (" ".join(field.get("labels") or []) or field.get("placeholder") or field.get("aria_label") or field.get("name") or field.get("id") or "(no accessible label)")[:160]
@@ -491,15 +501,15 @@ class InquiryFormDetector:
             for role, field in mapped.items():
                 try:
                     locator = frame.locator(field["selector"]).nth(int(field.get("index",0)))
-                    if not await locator.count() or not await locator.is_visible(): validation_errors.append(f"{role} field is no longer visible")
-                    elif not await locator.is_enabled(): validation_errors.append(f"{role} field is disabled")
-                    elif field.get("readonly"): validation_errors.append(f"{role} field is read-only")
+                    if field.get("required") or role == "message":
+                        if not await locator.count() or not await locator.is_visible(): validation_errors.append(f"{role} field is no longer visible")
+                        elif not await locator.is_enabled(): validation_errors.append(f"{role} field is disabled")
+                        elif field.get("readonly"): validation_errors.append(f"{role} field is read-only")
                 except Exception as exc:
-                    validation_errors.append(f"{role} field could not be validated ({type(exc).__name__})")
+                    if field.get("required") or role == "message":
+                        validation_errors.append(f"{role} field could not be validated ({type(exc).__name__})")
         if not best.get("has_send"):
             validation_errors.append("no visible inquiry send/submit control was identified")
-        elif not best.get("submit_button_enabled"):
-            validation_errors.append("the identified inquiry send/submit control is disabled")
         elif not best.get("submit_supported"):
             validation_errors.append("the identified send control is not a supported form button")
         meta = {"score":best["score"], "confidence":best["confidence"], "conventional":best["conventional"],
@@ -510,7 +520,7 @@ class InquiryFormDetector:
                 "destination_from_button":best.get("destination_from_button",False),
                 "destination_host":urlparse(urljoin(best["frame_url"], best.get("destination") or best["frame_url"])).hostname or "",
                 "missing_fields":missing, "required_unmapped_fields":required_unmapped, "validation_errors":validation_errors,
-                "unclassified_fields":[{"tag":f.get("tag",""),"type":f.get("type",""),
+                "unclassified_fields":[{"tag":f.get("tag",""),"type":f.get("type",""),"required":f.get("required",False),
                                         "label":(" ".join(f.get("labels") or []) or f.get("placeholder") or f.get("aria_label") or f.get("name") or f.get("id") or "(no accessible label)")[:160]}
                                        for f in best.get("fields",[]) if f.get("role")=="unclassified"][:20],
                 "submit_label":best.get("submit_label", ""), "submit_button_enabled":best.get("submit_button_enabled",False),
@@ -554,6 +564,8 @@ class InquiryFormDetector:
         if meta["unclassified_fields"]:
             detail_parts.append("Unclassified visible fields: " + "; ".join(f"{f['tag']} {f['label']}" for f in meta["unclassified_fields"][:8]) + ".")
         if validation_errors: detail_parts.append("Validation: " + "; ".join(validation_errors) + ".")
+        if best.get("has_send") and not best.get("submit_button_enabled"):
+            detail_parts.append("Send control is currently disabled; it will be checked again after filling.")
         if meta["destination_kind"] == "unknown-javascript-or-page-handler": detail_parts.append("The actual script submission destination is unknown and may be a third party.")
         elif not destination_same_origin: detail_parts.append(f"Form destination is external ({urlparse(destination).hostname or 'unknown'}).")
         diagnostics["selected_candidate"] = {"score":best["score"],"confidence":best["confidence"],"roles":best.get("roles",[]),
