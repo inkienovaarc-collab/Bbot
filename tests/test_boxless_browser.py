@@ -158,3 +158,38 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(db.stats('fixture')['send_attempts'],1)
         self.assertTrue(self.requests)
         self.assertTrue(all(method=='GET' and url==URL for method,url in self.requests),self.requests)
+
+    async def test_failed_scope_logs_saved_and_fresh_locators_without_values(self):
+        import json
+        await self.detect_initial()
+        original = InquiryFormDetector
+        class BadScopeDetector:
+            async def detect(self, page, campaign):
+                result = await original().detect(page, campaign)
+                result['fields']['__form__']['form_selector'] = '#missing-scope'
+                return result
+        with patch('app.engine.InquiryFormDetector',return_value=BadScopeDetector()):
+            result = await self.run_automatic()
+        self.assertEqual(result['status'],'MANUAL_ACTION_REQUIRED')
+        self.assertIn('re-identified inquiry form scope is missing',result['error'])
+        with db.connect() as conn:
+            events = conn.execute("SELECT message FROM events WHERE supplier_id=? AND stage='PREPARE_DIAGNOSTICS'",(self.sid,)).fetchall()
+        self.assertEqual(len(events),1)
+        message=events[0]['message']
+        details=json.loads(message.split(': ',1)[1])
+        self.assertEqual(details['phase'],'reidentifying_form')
+        self.assertEqual(details['saved']['selector'],'#main-inquiry')
+        self.assertEqual(details['fresh']['selector'],'#missing-scope')
+        self.assertEqual(details['fresh_detection_status'],'INQUIRY_FORM_FOUND')
+        self.assertEqual(details['initial_scope_count'],1)
+        self.assertFalse(details['initial_scope_visible'])
+        self.assertEqual(details['fresh_scope_count'],0)
+        self.assertEqual(details['fresh_selector_matches_now'],0)
+        self.assertEqual(details['saved_selector_matches_now'],1)
+        self.assertTrue(details['selected_frame_is_main'])
+        self.assertEqual(details['form_geometry'][0]['height'],0)
+        self.assertNotIn('buyer@example.org',message)
+        self.assertNotIn('Exact test inquiry',message)
+        self.assertNotIn('/contact',message)
+        self.assertEqual(db.stats('fixture')['send_attempts'],0)
+        self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)

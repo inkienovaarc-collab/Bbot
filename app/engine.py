@@ -1809,13 +1809,143 @@ async def _boxless_form_controls(form, fields: dict, *, require_enabled_button: 
         raise RuntimeError("The scoped Submit control label changed")
 
 
+def _diagnostic_selector(value, campaign: dict) -> str:
+    """Expose only simple structural selectors, never arbitrary page text or buyer data."""
+    if not isinstance(value, str) or not value: return ""
+    if len(value) > 180 or not (re.fullmatch(r"#[A-Za-z_][A-Za-z0-9_-]{0,63}", value)
+            or re.fullmatch(r'form\[name="[A-Za-z_][A-Za-z0-9_-]{0,63}"\]', value)
+            or re.fullmatch(r"form", value)
+            or re.fullmatch(r"html(?: > [a-z][a-z0-9-]*:nth-of-type\([0-9]+\))+(?: > [a-z][a-z0-9-]*:nth-of-type\([0-9]+\))*", value)):
+        return "[redacted or non-structural selector]"
+    if re.search(r"[0-9]{7,}|[a-fA-F0-9]{24,}", value): return "[redacted or non-structural selector]"
+    private_keys = ('company','contact_name','first_name','last_name','reply_email','phone','address','address2','city','postal_code','inquiry_message')
+    normalized = re.sub(r'[^a-z0-9]', '', value.casefold())
+    for key in private_keys:
+        secret = str(campaign.get(key) or '').strip().casefold()
+        pieces = [secret] if key == 'inquiry_message' else [secret, *re.findall(r'[a-z0-9]+', secret)]
+        for piece in pieces:
+            candidate = re.sub(r'[^a-z0-9]', '', piece)
+            if len(candidate) >= 4 and candidate in normalized:
+                return "[redacted or non-structural selector]"
+    return value
+
+
+def _diagnostic_origin(url) -> str:
+    # Do not expose paths, credentials, query strings or fragments, which may contain personal data.
+    try:
+        parsed = urlparse(url)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname: return ''
+        return f"{parsed.scheme}://{parsed.hostname.lower()}"
+    except Exception:
+        return ''
+
+
+def _diagnostic_form_meta(fields, campaign):
+    fields = fields if isinstance(fields, dict) else {}
+    meta = fields.get('__form__') or {}
+    if not isinstance(meta, dict): meta = {}
+    roles = {'name','first_name','last_name','email','phone','country','company','message','subject','website','address','city','region','postal_code','job_title'}
+    index = meta.get('form_index')
+    score = meta.get('score')
+    selector = meta.get('form_selector') if isinstance(meta.get('form_selector'), str) else ''
+    selector_kind = ('id' if selector.startswith('#') else 'form_name' if selector.startswith('form[name=') else
+                     'form' if selector == 'form' else 'path' if selector.startswith('html > ') else 'other' if selector else 'missing')
+    return {'selector':_diagnostic_selector(selector, campaign), 'selector_kind':selector_kind,
+            'selector_length':min(len(selector), 4096), 'selector_has_escape':'\\' in selector,
+            'selector_looks_like_dom_object':bool(re.search(r'object.{0,30}HTML(?:Input|Form|Select|TextArea|Button|Element)', selector, re.IGNORECASE)),
+            'index':index if isinstance(index, int) and not isinstance(index, bool) else None,
+            'frame_origin':_diagnostic_origin(meta.get('frame_url')),
+            'score':score if isinstance(score, (int, float)) and not isinstance(score, bool) else None,
+            'conventional':meta.get('conventional') if isinstance(meta.get('conventional'), bool) else None,
+            'roles':sorted(role for role in fields if role in roles)}
+
+
+async def _log_preparation_diagnostics(supplier_id: int, trace: dict, exc: Exception):
+    """Best-effort, read-only diagnostics; never inspect or record field values or DOM text."""
+    if trace.get('logged'): return
+    trace['logged'] = True
+    try:
+        supplier = db.get_supplier(supplier_id)
+        if not supplier: return
+        campaign = db.campaign(supplier['campaign_id']) or {}
+        report = {'phase':trace.get('phase', 'preflight'), 'exception_type':type(exc).__name__,
+                  'saved':_diagnostic_form_meta(trace.get('saved_fields') or supplier.get('form_map'), campaign)}
+        fresh = trace.get('fresh_fields')
+        if fresh is not None:
+            report['fresh'] = _diagnostic_form_meta(fresh, campaign)
+            status = trace.get('fresh_status', '')
+            known_statuses = {'INQUIRY_FORM_FOUND','HUMAN_VERIFICATION_REQUIRED','FORM_NOT_FOUND','FORM_INACCESSIBLE',
+                              'FORM_FOUND_FIELD_MAPPING_INCOMPLETE','FORM_FOUND_NEEDS_REVIEW','FORM_FOUND_VALIDATION_FAILED','FORM_FOUND_DESTINATION_UNVERIFIED'}
+            report['fresh_detection_status'] = status if status in known_statuses else 'unknown'
+        reason = trace.get('attention_reason')
+        if reason in ('fill_failed','required_fields_unresolved','verification_required','review_required'):
+            report['attention_reason'] = reason
+        for key in ('initial_scope_count','initial_scope_visible','fresh_scope_count','fresh_scope_visible','response_status'):
+            value = trace.get(key)
+            if isinstance(value, (bool, int)): report[key] = value
+        page, frame = trace.get('page'), trace.get('frame')
+        if page is not None:
+            try:
+                report['page_origin'] = _diagnostic_origin(page.url)
+                frames = list(page.frames)
+                report['frame_count'] = len(frames)
+                report['matching_frame_count'] = sum(1 for item in frames if frame is not None and item.url == frame.url and (item.name or '') == (frame.name or ''))
+                report['selected_frame_is_main'] = frame is not None and frame == page.main_frame
+            except Exception:
+                report['frame_probe'] = 'unavailable'
+        if frame is not None:
+            report['probe_frame_origin'] = _diagnostic_origin(frame.url)
+            async def probe():
+                result = {}
+                # Current total matches are separate from the decision-time scoped counts above.
+                for name, fields in (('saved', trace.get('saved_fields')), ('fresh', fresh)):
+                    if not isinstance(fields, dict): continue
+                    meta = fields.get('__form__') or {}
+                    selector = meta.get('form_selector') if isinstance(meta, dict) else None
+                    if not isinstance(selector, str) or not selector: continue
+                    try:
+                        count = await frame.locator(selector).count()
+                        if isinstance(count, int): result[name + '_selector_matches_now'] = count
+                    except Exception:
+                        result[name + '_selector_probe'] = 'unavailable'
+                try:
+                    # Only geometry/visibility and counts; no element attributes, values, or text.
+                    forms = await frame.evaluate(r"""() => [...document.querySelectorAll('form')].slice(0,20).map((e, index) => {
+                        const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+                        return {index, width:Math.round(r.width), height:Math.round(r.height),
+                                displayed:s.display!=='none', visibility:s.visibility, opacity_zero:Number(s.opacity)===0};
+                    })""")
+                    if isinstance(forms, list):
+                        result['form_geometry'] = []
+                        for item in forms[:20]:
+                            if not isinstance(item, dict): continue
+                            geometry = {k:v for k,v in item.items() if k in ('index','width','height') and isinstance(v, (int, float)) and not isinstance(v, bool) and -100000 <= v <= 100000}
+                            geometry.update({k:item[k] for k in ('displayed','opacity_zero') if isinstance(item.get(k), bool)})
+                            if item.get('visibility') in ('visible','hidden','collapse'): geometry['visibility'] = item['visibility']
+                            result['form_geometry'].append(geometry)
+                except Exception:
+                    result['geometry_probe'] = 'unavailable'
+                return result
+            try: report.update(await asyncio.wait_for(probe(), timeout=2))
+            except Exception: report['scope_probe'] = 'unavailable'
+        db.log(supplier['campaign_id'], 'Preparation diagnostics (no field values): ' + json.dumps(report, ensure_ascii=False, separators=(',', ':')), 'PREPARE_DIAGNOSTICS', 'WARNING', supplier_id)
+    except Exception:
+        # Diagnostics must never interfere with safeguards or the original error.
+        pass
+
+
 async def prepare_one(supplier_id: int, *, automatic: bool = False, background: bool = False):
     """Prepare campaign values for review or an authorized automatic send."""
     async with _prepared_lock(supplier_id):
-        return await _prepare_one_locked(supplier_id, automatic=automatic, background=background)
+        trace = {'phase':'preflight'}
+        try:
+            return await _prepare_one_locked(supplier_id, automatic=automatic, background=background, trace=trace)
+        except Exception as exc:
+            await _log_preparation_diagnostics(supplier_id, trace, exc)
+            raise
 
 
-async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, background: bool = False):
+async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, background: bool = False, trace: dict):
     s = db.get_supplier(supplier_id)
     if not s: raise ValueError("Supplier record not found")
     if s["status"] in ("SUBMISSION_UNCONFIRMED", "SUBMITTED") and supplier_id in _PREPARED_SESSIONS:
@@ -1850,6 +1980,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         raise ValueError("Visible browser mode must be enabled in the campaign before preparing supplier contact details")
     fields = _refresh_saved_form_values(s["form_map"] or {}, c)
     meta = fields.get("__form__", {})
+    trace['saved_fields'] = fields
     if background and (meta.get("score", 0) < 80 or not fields.get("message", {}).get("selector") or not meta.get("form_selector")):
         raise ValueError("A high-confidence scoped inquiry message field is required for automatic preparation")
     if not meta.get("destination_safe_public_http"):
@@ -1864,6 +1995,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
     pw = browser = page = None
     challenge_seen = s["status"] == "HUMAN_VERIFICATION_REQUIRED" or bool(meta.get("verification_required"))
     try:
+        trace['phase'] = 'opening_browser'
         pw = await async_playwright().start()
         browser = await pw.chromium.launch(headless=not c.get("show_browser", False) if (automatic or background) else False)
         context = await browser.new_context(service_workers="block")
@@ -1874,7 +2006,10 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         else:
             await context.route("**/*", _guard_route)
         page = await context.new_page()
+        trace['page'] = page
+        trace['phase'] = 'opening_contact_page'
         response = await _safe_goto(page, s["inquiry_form_url"])
+        if response is not None and isinstance(response.status, int): trace['response_status'] = response.status
         if not _safe_public_url(page.url) or not _same_supplier_site(page.url, _host(s["website_url"])) or _is_mic(page.url):
             raise RuntimeError("The supplier contact page redirected outside the saved supplier site")
         challenge_seen = bool(await _challenge(page) or s["status"] == "HUMAN_VERIFICATION_REQUIRED" or meta.get("verification_required"))
@@ -1884,8 +2019,10 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             # Never type into an interstitial or a possibly stale mapping. Only a
             # freshly reidentified high-confidence form with a distinct visible
             # verification input may be prepared, without touching that input.
+            trace['phase'] = 'verification_rescan'
             latest = await InquiryFormDetector().detect(page, c)
             fresh = latest.get("fields") or {}
+            trace.update(phase='verification_rescan', fresh_fields=fresh, fresh_status=latest.get('status', ''))
             fresh_meta = fresh.get("__form__") or {}
             previous_roles = {role for role in fields if not role.startswith("__")}
             new_roles = {role for role in fresh if not role.startswith("__")}
@@ -1902,6 +2039,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             fields = _refresh_saved_form_values(fresh, c)
             meta = fields["__form__"]
             meta["verification_required"] = True
+        trace['phase'] = 'locating_saved_form'
         expected_url = meta.get("frame_url") or page.url
         frame_name = meta.get("frame_name") or ""
         frame = next((candidate for candidate in page.frames if candidate.url == expected_url and (not frame_name or candidate.name == frame_name)), None)
@@ -1911,6 +2049,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
                           urlparse(candidate.url).path == expected.path), None)
         if frame is None and _same_supplier_site(expected_url, _host(s["website_url"])):
             frame = page.main_frame
+        trace['frame'] = frame
         if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
             raise RuntimeError("The saved inquiry form frame is unavailable or not on the verified supplier site")
         selector = meta.get("form_selector") or ""
@@ -1934,11 +2073,16 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
                 if not controls_visible: await form.wait_for(state="visible", timeout=6000)
             except Exception:
                 pass
-        if not await form.count() or not await form.is_visible():
+        initial_count = await form.count()
+        initial_visible = await form.is_visible() if initial_count else False
+        trace.update(initial_scope_count=initial_count, initial_scope_visible=initial_visible)
+        if not initial_count or not initial_visible:
             # The form element can have no layout box while its controls are
             # visible. Always rescan before accepting a different locator.
+            trace['phase'] = 'reidentifying_form'
             latest = latest if challenge_seen else await InquiryFormDetector().detect(page, c)
             fresh = latest.get("fields", {})
+            trace.update(phase='reidentifying_form', fresh_fields=fresh, fresh_status=latest.get('status', ''))
             old_roles = {r for r in fields if not r.startswith("__")}
             fresh_roles = {r for r in fresh if not r.startswith("__")}
             same_labels = all((fields[r].get("label") or '').strip().casefold() == (fresh[r].get("label") or '').strip().casefold() for r in old_roles & fresh_roles)
@@ -1949,14 +2093,19 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
             fields = _refresh_saved_form_values(fresh, c)
             meta = fields["__form__"]
             frame = next((f for f in page.frames if f.url == meta.get("frame_url") and (not meta.get("frame_name") or f.name == meta.get("frame_name"))), None)
+            trace['frame'] = frame
             if frame is None or not _same_supplier_site(frame.url, _host(s["website_url"])):
                 raise RuntimeError("The re-identified inquiry frame is not on the supplier site")
             selector = meta.get("form_selector") or ""
             if not selector: raise RuntimeError("The re-identified inquiry has no stable scope")
             form = frame.locator(selector).nth(int(meta.get("form_index", 0)))
-            if not await form.count():
+            fresh_count = await form.count()
+            trace['fresh_scope_count'] = fresh_count
+            if not fresh_count:
                 raise RuntimeError("The re-identified inquiry form scope is missing")
-            if not await form.is_visible():
+            fresh_visible = await form.is_visible()
+            trace['fresh_scope_visible'] = fresh_visible
+            if not fresh_visible:
                 # Only a conventional form with one unambiguous high-confidence
                 # match is eligible; controls still have to be scoped and usable.
                 if not _same_form_fingerprint(previous_fields, fields, same_locator=True):
@@ -1969,6 +2118,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
                 boxless_verified = True
                 meta["boxless_scope_verified"] = True
                 db.log(c["id"], "Form container has no visible box; a fresh unambiguous form and its visible scoped controls were verified.", "PREPARE", supplier_id=supplier_id)
+        trace['phase'] = 'validating_and_filling'
         if _host(page.url) != _host(s["website_url"]): raise RuntimeError("Supplier page redirected to a different host; preparation stopped")
         if (automatic or background) and not await _preparation_can_continue(c["id"]):
             raise RuntimeError("Campaign stopped before preparation; no Send click was made")
@@ -2084,6 +2234,10 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         # review-only. Record what was actually filled separately from drafts.
         incomplete = bool(errors or meta.get("missing_fields") or meta.get("required_unmapped_fields") or meta.get("validation_errors") or s["status"] not in ("INQUIRY_FORM_FOUND", "MANUAL_ACTION_REQUIRED"))
         if challenge_seen or (background and (incomplete or not c.get("show_browser"))):
+            if errors or incomplete or challenge_seen:
+                trace['attention_reason'] = ('verification_required' if challenge_seen else 'fill_failed' if errors else
+                                             'required_fields_unresolved' if meta.get("missing_fields") or meta.get("required_unmapped_fields") else 'review_required')
+                await _log_preparation_diagnostics(supplier_id, trace, RuntimeError("Preparation needs attention"))
             visible = bool(c.get("show_browser"))
             meta["preparation_errors"] = errors
             meta["review_session_open"] = visible
@@ -2127,6 +2281,7 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
         db.log(c["id"], "Campaign-specific values filled; no Send control has been clicked." if automatic else "Campaign-specific contact and inquiry values were filled in the visible supplier form. The browser remains open for review; no Send control was clicked.", "PREPARE", supplier_id=supplier_id)
         return db.get_supplier(supplier_id)
     except Exception as exc:
+        await _log_preparation_diagnostics(supplier_id, trace, exc)
         status = "HUMAN_VERIFICATION_REQUIRED" if challenge_seen or "verification" in str(exc).lower() else s["status"]
         if challenge_seen and "verification" not in str(exc).lower():
             exc = RuntimeError(f"Human verification is present; form could not be safely prepared: {exc}")
