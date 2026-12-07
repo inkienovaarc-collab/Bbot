@@ -99,6 +99,14 @@ class BoxlessChromiumTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result['form_map']['__form__']['boxless_scope_verified'])
         self.assertEqual(result['form_map']['__form__']['prepared_values']['message'],'Exact test inquiry')
         self.assertEqual(db.stats('fixture')['send_attempts'],1)
+        with db.connect() as conn:
+            events=[dict(row) for row in conn.execute("SELECT * FROM events WHERE stage='TIMING' AND supplier_id=?",(self.sid,))]
+        messages='\n'.join(e['message'] for e in events)
+        self.assertIn('Form preparation',messages)
+        self.assertIn('Send checks and click workflow',messages)
+        self.assertIn('Send control click (delivery not verified)',messages)
+        self.assertNotIn('Exact test inquiry',messages)
+        self.assertNotIn('buyer@example.org',messages)
         self.assertTrue(all(method == 'GET' and url == URL for method,url in self.requests),self.requests)
 
     async def test_duplicate_equal_inquiry_forms_are_not_filled_or_sent(self):

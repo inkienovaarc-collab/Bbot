@@ -201,7 +201,10 @@ function appendProcessingEvents(events){
   const row=document.createElement('div');row.className=`log-row ${event.level==='ERROR'?'error':''}`;
   const time=document.createElement('time');time.textContent=new Date(event.timestamp).toLocaleString();
   const stage=document.createElement('span');stage.className='stage';stage.textContent=event.stage||'';
-  const message=document.createElement('span');message.textContent=event.message||'';
+  const message=document.createElement('span');
+  const timingSupplier=event.stage==='TIMING'&&event.supplier_id?currentCampaignData?.suppliers?.find(s=>s.id===event.supplier_id):null;
+  const timingPrefix=event.stage==='TIMING'&&event.supplier_id?`Supplier ${timingSupplier?.name||'#'+event.supplier_id} · `:'';
+  message.textContent=timingPrefix+(event.message||'');
   row.append(time,stage,message);log.appendChild(row);lastEventId=Math.max(lastEventId,event.id);
  }
  if(wasAtBottom)log.scrollTop=log.scrollHeight;

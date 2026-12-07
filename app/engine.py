@@ -11,7 +11,7 @@ from pathlib import Path
 
 from playwright.async_api import async_playwright, TimeoutError as PlaywrightTimeout
 
-from . import db, website_search
+from . import db, timing, website_search
 from .form_detector import InquiryFormDetector, _is_verification_field
 from .form_utils import build_inquiry_message
 
@@ -256,30 +256,39 @@ async def _wait_for_stable_mic_search(page):
         await asyncio.sleep(0.2)
 
 
+@timing.timed("Page navigation including readiness")
 async def _safe_goto(page, url: str, *, wait_for_mic_search: bool = False):
     if not _safe_public_url(url): raise ValueError("Blocked non-public or non-HTTP(S) navigation target")
-    response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+    with timing.measure("Navigation to DOM content loaded"):
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
     async def idle():
-        try: await page.wait_for_load_state("networkidle", timeout=7000)
-        except PlaywrightTimeout: pass
-    if not wait_for_mic_search or not _is_mic(url):
-        await idle()
-    else:
-        # Race only the landing search control against the existing idle wait.
-        # Forms and all other navigation continue to wait as before.
-        idle_task = asyncio.create_task(idle())
-        ready_task = asyncio.create_task(_wait_for_stable_mic_search(page))
         try:
-            done, _ = await asyncio.wait((idle_task, ready_task), return_when=asyncio.FIRST_COMPLETED)
-            if ready_task not in done or ready_task.cancelled() or ready_task.exception() or not ready_task.result():
-                await idle_task
-        finally:
-            for task in (idle_task, ready_task):
-                if not task.done(): task.cancel()
-            await asyncio.gather(idle_task, ready_task, return_exceptions=True)
+            await page.wait_for_load_state("networkidle", timeout=7000)
+            return "NETWORK_IDLE"
+        except PlaywrightTimeout:
+            return "NETWORK_IDLE_TIMEOUT"
+    with timing.measure("Navigation readiness wait") as readiness:
+        if not wait_for_mic_search or not _is_mic(url):
+            readiness.status(await idle())
+        else:
+            # Race only the landing search control against the existing idle wait.
+            # Forms and all other navigation continue to wait as before.
+            idle_task = asyncio.create_task(idle())
+            ready_task = asyncio.create_task(_wait_for_stable_mic_search(page))
+            try:
+                done, _ = await asyncio.wait((idle_task, ready_task), return_when=asyncio.FIRST_COMPLETED)
+                if ready_task not in done or ready_task.cancelled() or ready_task.exception() or not ready_task.result():
+                    readiness.status(await idle_task)
+                else:
+                    readiness.status("SEARCH_READY")
+            finally:
+                for task in (idle_task, ready_task):
+                    if not task.done(): task.cancel()
+                await asyncio.gather(idle_task, ready_task, return_exceptions=True)
     return response
 
 
+@timing.timed("Labeled control click and document readiness")
 async def _click_exact_visible_text(page, text: str) -> bool:
     candidates = page.get_by_text(text, exact=True)
     for i in range(min(await candidates.count(), 30)):
@@ -354,7 +363,17 @@ _SUPPLIER_CARD_INFO = r"""a => {
 
 
 async def _supplier_result_rows(page) -> list[dict]:
-    """Extract only supplier-name links inside individual Supplier List result cards."""
+    """Read qualifying cards in one snapshot; fall back to individual DOM reads."""
+    try:
+        snapshot = await _supplier_results_snapshot(page)
+        return [{"name": name, "profile_url": profile, "profile_link_index": index}
+                for index, profile, name in snapshot]
+    except Exception:
+        return await _supplier_result_rows_legacy(page)
+
+
+async def _supplier_result_rows_legacy(page) -> list[dict]:
+    """Extract supplier-name links individually if an atomic DOM snapshot fails."""
     anchors = page.locator("a[href]")
     rows, seen = [], set()
     for i in range(await anchors.count()):
@@ -515,6 +534,7 @@ async def _supplier_results_snapshot(page) -> tuple:
     return tuple(result)
 
 
+@timing.timed("Supplier results stability check")
 async def _wait_for_stable_supplier_results(page, campaign_id: str, first_url: str):
     """Wait for the entire identifiable card set to remain unchanged, then recheck it."""
     loop = asyncio.get_running_loop()
@@ -563,6 +583,7 @@ def _listing_signature(rows: list[dict]) -> tuple:
     return tuple(sorted(_profile_key(row['profile_url']) for row in rows))
 
 
+@timing.timed("Supplier list next page", result_hint="advance")
 async def _advance_supplier_page(page, first_url: str) -> bool:
     """Click a verified Next control once and require the displayed supplier cards to change."""
     before = _listing_signature(await _supplier_result_rows(page))
@@ -586,12 +607,15 @@ async def _advance_supplier_page(page, first_url: str) -> bool:
 
 async def _discovery_can_continue(campaign_id: str) -> bool:
     campaign = db.campaign(campaign_id)
-    while campaign and campaign['state'] == 'PAUSED':
-        await asyncio.sleep(1)
-        campaign = db.campaign(campaign_id)
+    if campaign and campaign['state'] == 'PAUSED':
+        with timing.checkpoint_pause():
+            while campaign and campaign['state'] == 'PAUSED':
+                await asyncio.sleep(1)
+                campaign = db.campaign(campaign_id)
     return bool(campaign and campaign['state'] != 'STOPPED')
 
 
+@timing.timed("Supplier list discovery", campaign_arg=1)
 async def _collect_supplier_pages(page, campaign_id: str, first_url: str) -> dict | None:
     """Collect unique profiles up to the optional campaign-wide discovery limit."""
     campaign = db.campaign(campaign_id)
@@ -659,6 +683,7 @@ def _add_saved_listing_hints(page_for_profile: dict, suppliers: list[dict], prod
             page_for_profile.setdefault(_profile_key(supplier['profile_url']), supplier['listing_page'])
 
 
+@timing.timed("Return to supplier list page")
 async def _navigate_to_supplier_page(page, first_url: str, index: int):
     """Restore the search and replay pagination for suppliers discovered on later pages."""
     await _safe_goto(page, first_url)
@@ -668,6 +693,7 @@ async def _navigate_to_supplier_page(page, first_url: str, index: int):
             raise RuntimeError("The original supplier results page can no longer be reached")
 
 
+@timing.timed("Find supplier in Made-in-China list", supplier_arg=2, result_hint="found")
 async def _reidentify_supplier(page, first_url: str, supplier: dict, page_index: int):
     """Try the saved page, then scan the current search if pagination has shifted."""
     if _same_supplier_results_route(page.url, first_url):
@@ -755,6 +781,7 @@ def _choose_supplier_work(existing: list[dict], page_for_profile: dict) -> tuple
     return selected, len(finished)
 
 
+@timing.timed("Click to destination including popup resolution")
 async def _click_and_resolve_page(page, context, locator):
     """Click once, prioritizing popups; finish early only for an exact same-tab link.
 
@@ -799,44 +826,46 @@ async def _click_and_resolve_page(page, context, locator):
     popup_page = None
     try:
         try:
-            await locator.click(timeout=7000)
+            with timing.measure("Navigation control click"):
+                await locator.click(timeout=7000)
         except PlaywrightTimeout:
             # The click may already have happened; never click again here.
             pass
-        remaining = max(0, deadline - loop.time())
-        if remaining and not popup_future.done() and not nav_future.done():
-            await asyncio.wait((popup_future, nav_future), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
-        if nav_future.done() and not popup_future.done():
-            async def exact_script_free_document():
-                try:
-                    remaining = deadline - loop.time()
-                    if remaining <= 0: return False
-                    await page.wait_for_load_state('domcontentloaded', timeout=max(1, int(remaining * 1000)))
-                    if urlparse(page.url)._replace(fragment='').geturl() != expected_url: return False
-                    remaining = deadline - loop.time()
-                    if remaining <= 0: return False
-                    return bool(await asyncio.wait_for(page.evaluate("""() => {
-                        if (document.scripts.length || document.querySelector('iframe,frame,object,embed,meta[http-equiv="refresh" i]')) return false;
-                        return ![document.documentElement, ...document.querySelectorAll('*')].filter(Boolean)
-                            .some(el => [...el.attributes].some(attr => /^on/i.test(attr.name)));
-                    }"""), timeout=remaining))
-                except Exception:
-                    return False
-            # A script-bearing destination could open a popup later; it retains
-            # the full wait. Redirects, including client-side ones, also fall
-            # back rather than treating an intermediate URL as the destination.
-            fast = await exact_script_free_document()
+        with timing.measure("Popup and navigation resolution wait"):
             remaining = max(0, deadline - loop.time())
-            if fast and remaining:
-                await asyncio.wait((popup_future,), timeout=min(0.25, remaining))
-                fast = not popup_future.done() and await exact_script_free_document()
-            remaining = max(0, deadline - loop.time())
-            if not fast and remaining and not popup_future.done():
-                await asyncio.wait((popup_future,), timeout=remaining)
-        if popup_future.done(): popup_page = popup_future.result()
-        if popup_page is None:
-            new_pages = [candidate for candidate in context.pages if candidate not in previous_pages]
-            if new_pages: popup_page = new_pages[-1]
+            if remaining and not popup_future.done() and not nav_future.done():
+                await asyncio.wait((popup_future, nav_future), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if nav_future.done() and not popup_future.done():
+                async def exact_script_free_document():
+                    try:
+                        remaining = deadline - loop.time()
+                        if remaining <= 0: return False
+                        await page.wait_for_load_state('domcontentloaded', timeout=max(1, int(remaining * 1000)))
+                        if urlparse(page.url)._replace(fragment='').geturl() != expected_url: return False
+                        remaining = deadline - loop.time()
+                        if remaining <= 0: return False
+                        return bool(await asyncio.wait_for(page.evaluate("""() => {
+                            if (document.scripts.length || document.querySelector('iframe,frame,object,embed,meta[http-equiv="refresh" i]')) return false;
+                            return ![document.documentElement, ...document.querySelectorAll('*')].filter(Boolean)
+                                .some(el => [...el.attributes].some(attr => /^on/i.test(attr.name)));
+                        }"""), timeout=remaining))
+                    except Exception:
+                        return False
+                # A script-bearing destination could open a popup later; it retains
+                # the full wait. Redirects, including client-side ones, also fall
+                # back rather than treating an intermediate URL as the destination.
+                fast = await exact_script_free_document()
+                remaining = max(0, deadline - loop.time())
+                if fast and remaining:
+                    await asyncio.wait((popup_future,), timeout=min(0.25, remaining))
+                    fast = not popup_future.done() and await exact_script_free_document()
+                remaining = max(0, deadline - loop.time())
+                if not fast and remaining and not popup_future.done():
+                    await asyncio.wait((popup_future,), timeout=remaining)
+            if popup_future.done(): popup_page = popup_future.result()
+            if popup_page is None:
+                new_pages = [candidate for candidate in context.pages if candidate not in previous_pages]
+                if new_pages: popup_page = new_pages[-1]
     finally:
         page.remove_listener('popup', on_popup)
         page.remove_listener('framenavigated', on_navigation)
@@ -852,6 +881,7 @@ async def _click_and_resolve_page(page, context, locator):
     return destination
 
 
+@timing.timed("Open Made-in-China supplier profile", supplier_arg=3)
 async def _open_supplier_profile(page, context, profile_link, supplier: dict, results_url: str):
     """Click the supplier-name link; if its script route misfires, follow that same saved profile href."""
     clicked_page = await _click_and_resolve_page(page, context, profile_link)
@@ -1004,20 +1034,27 @@ def _is_external_supplier_website(url: str, mic_contact_url: str) -> bool:
     return _safe_public_url(url) and not _is_mic(url) and _host(url) != _host(mic_contact_url)
 
 
+@timing.timed("Resolve external destination and readiness", result_hint="resolved")
 async def _wait_for_external_destination(page, source_url: str, timeout: int = 12000) -> bool:
     try:
-        await page.wait_for_url(lambda current: _is_external_supplier_website(current, source_url), wait_until="domcontentloaded", timeout=timeout)
+        with timing.measure("Wait for external website URL"):
+            await page.wait_for_url(lambda current: _is_external_supplier_website(current, source_url), wait_until="domcontentloaded", timeout=timeout)
     except Exception:
         # Failed/blocked DNS or navigation still permits the exact labeled href
         # to be retried below; do not silently reinterpret it as a verified site.
         pass
     if _is_external_supplier_website(page.url, source_url):
-        try: await page.wait_for_load_state("networkidle", timeout=5000)
-        except PlaywrightTimeout: pass
+        with timing.measure("External website network idle wait") as readiness:
+            try:
+                await page.wait_for_load_state("networkidle", timeout=5000)
+                readiness.status("NETWORK_IDLE")
+            except PlaywrightTimeout:
+                readiness.status("NETWORK_IDLE_TIMEOUT")
         return _is_external_supplier_website(page.url, source_url)
     return False
 
 
+@timing.timed("Open supplier website")
 async def _open_external_supplier_website(page, context, control, website_href: str):
     """Click the exact Showroom-row Website control, then resolve its final external destination."""
     source_url = page.url
@@ -1037,9 +1074,14 @@ async def _open_external_supplier_website(page, context, control, website_href: 
     if website_href and _safe_public_url(href) and href.split("#", 1)[0] != source_url.split("#", 1)[0]:
         fallback = await context.new_page()
         try:
-            await fallback.goto(href, wait_until="domcontentloaded", timeout=45000, referer=source_url)
-            try: await fallback.wait_for_load_state("networkidle", timeout=7000)
-            except PlaywrightTimeout: pass
+            with timing.measure("Website fallback navigation to DOM content loaded"):
+                await fallback.goto(href, wait_until="domcontentloaded", timeout=45000, referer=source_url)
+            with timing.measure("Website fallback network idle wait") as readiness:
+                try:
+                    await fallback.wait_for_load_state("networkidle", timeout=7000)
+                    readiness.status("NETWORK_IDLE")
+                except PlaywrightTimeout:
+                    readiness.status("NETWORK_IDLE_TIMEOUT")
             if await _wait_for_external_destination(fallback, source_url, timeout=8000):
                 return fallback
         except Exception:
@@ -1174,6 +1216,7 @@ async def _challenge(page) -> bool:
     return False
 
 
+@timing.timed("Diagnostic screenshot", campaign_arg=2)
 async def _save_screenshot(page, path: str, campaign_id: str, stage: str, supplier_id: int | None = None):
     """Screenshots are diagnostics; failure to capture one must not abort supplier navigation."""
     try:
@@ -1232,6 +1275,7 @@ def _skip_duplicate_website(supplier: dict, campaign_id: str, website: str, cont
     return False
 
 
+@timing.timed("Supplier website and form workflow", campaign_arg=3, supplier_arg=2)
 async def _process_supplier_website(context, website_page, supplier: dict, campaign_id: str, contact_url: str, *, preserve_existing: bool = False, response_statuses=None, blocked_navigations=None):
     """Inspect an already corroborated supplier site using the shared form workflow."""
     c = db.campaign(campaign_id)
@@ -1271,6 +1315,7 @@ async def _process_supplier_website(context, website_page, supplier: dict, campa
     return await _process_supplier_contact_page(form_page, supplier, campaign_id, website, contact_url, preserve_existing=preserve_existing, response_statuses=response_statuses)
 
 
+@timing.timed("Contact page form workflow", campaign_arg=2, supplier_arg=1)
 async def _process_supplier_contact_page(form_page, supplier: dict, campaign_id: str, website: str, contact_url: str, *, preserve_existing: bool = False, response_statuses=None):
     """Freshly inspect a known supplier contact page, then use normal send safeguards."""
     c = db.campaign(campaign_id)
@@ -1288,7 +1333,9 @@ async def _process_supplier_contact_page(form_page, supplier: dict, campaign_id:
     db.update_supplier(sid, supplier_emails=supplier_emails)
     if form_emails:
         db.log(campaign_id, f"Captured {len(form_emails)} additional public email address(es) from the supplier Contact Us page", "CONTACT_EMAILS", supplier_id=sid)
-    detection = await InquiryFormDetector().detect(form_page, c)
+    with timing.measure("Form detection") as detector_span:
+        detection = await InquiryFormDetector().detect(form_page, c)
+        detector_span.status(detection)
     form_map = detection["fields"]
     detection_status = detection["status"]
     if detection_status == "HUMAN_VERIFICATION_REQUIRED" or await _challenge(form_page):
@@ -1329,6 +1376,7 @@ async def _process_supplier_contact_page(form_page, supplier: dict, campaign_id:
     return detection_status
 
 
+@timing.timed("Supplier website search fallback", campaign_arg=1)
 async def _run_website_search_fallback(context, campaign_id: str, supplier_ids: list[int], *, preserve_existing: bool = False):
     """Batch-search only suppliers whose profile website could not be opened."""
     if not supplier_ids: return
@@ -1338,7 +1386,8 @@ async def _run_website_search_fallback(context, campaign_id: str, supplier_ids: 
         group = [s for s in group if s and s['status'] == 'WEBSITE_NOT_FOUND' and (not s.get('submission_timestamp') or _retry_override_active(s))]
         if not group: continue
         try:
-            results = await website_search.search_batch(group)
+            with timing.measure("Website search batch request"):
+                results = await website_search.search_batch(group)
         except Exception as exc:
             db.log(campaign_id, str(exc), "WEBSITE_SEARCH", "WARNING")
             return
@@ -1346,59 +1395,62 @@ async def _run_website_search_fallback(context, campaign_id: str, supplier_ids: 
         for supplier in group:
             if not await _discovery_can_continue(campaign_id): return
             sid = supplier['id']
-            candidates = website_search.candidates_for(supplier, results)
-            candidates = [r for r in candidates if _safe_public_url(r['url']) and not _is_mic(r['url'])]
-            candidate_urls = list(dict.fromkeys(r['url'] for r in candidates))[:5]
-            verified = []
-            for url in candidate_urls:
-                candidate_page = await context.new_page()
-                try:
-                    await _safe_goto(candidate_page, url)
-                    if _is_mic(candidate_page.url) or not _safe_public_url(candidate_page.url) or await _challenge(candidate_page): continue
-                    # Never trust search snippets as proof of ownership.
-                    text = await candidate_page.locator("body").inner_text(timeout=5000)
-                    evidence = website_search.corroborate(supplier, text, candidate_page.url)
-                    if evidence:
-                        verified.append((candidate_page.url, evidence))
-                except Exception:
-                    pass
-                finally:
-                    try: await candidate_page.close()
-                    except Exception: pass
-            # Multiple conflicting candidates are reviewed rather than arbitrarily chosen.
-            hosts = {_host(url) for url, _ in verified}
-            if len(hosts) == 1:
-                url, evidence = verified[0]
-                website_page = await context.new_page()
-                try:
-                    await _safe_goto(website_page, url)
-                    if not _same_supplier_site(website_page.url, _host(url)):
-                        raise RuntimeError("Corroborated candidate changed domain on reopening")
-                    if await _challenge(website_page):
-                        raise RuntimeError("Human verification appeared on candidate website")
-                    refreshed_text = await website_page.locator("body").inner_text(timeout=5000)
-                    evidence = website_search.corroborate(supplier, refreshed_text, website_page.url)
-                    if not evidence:
-                        raise RuntimeError("Search candidate could not be re-corroborated after reopening")
-                    db.update_supplier(sid, website_source="Tavily search; corroborated site", website_evidence="; ".join(evidence))
-                    db.log(campaign_id, f"Search-discovered website corroborated from public details: {website_page.url}; {'; '.join(evidence)}", "WEBSITE_SEARCH", supplier_id=sid)
-                    await _process_supplier_website(context, website_page, supplier, campaign_id, supplier.get('contact_page_url') or '', preserve_existing=preserve_existing)
-                except Exception as exc:
-                    db.update_supplier(sid, status="WEBSITE_REVIEW_REQUIRED", error=f"Search candidate could not be safely inspected ({type(exc).__name__})", stage="Search candidate needs review")
-                finally:
-                    for p in list(context.pages):
-                        if p is website_page:
-                            try: await p.close()
-                            except Exception: pass
-            elif candidate_urls:
-                details = dict(supplier.get('contact_details') or {})
-                details['website_candidates'] = candidate_urls
-                db.update_supplier(sid, status="WEBSITE_REVIEW_REQUIRED", contact_details=details,
-                                   website_source="Tavily search; unverified", website_evidence="Company-name search results only; ownership not established",
-                                   error="Website candidates require manual verification; no automatic inquiry will be sent.", stage="Search candidates need review")
-                db.log(campaign_id, f"{len(candidate_urls)} search candidate(s) need manual verification; no website was selected.", "WEBSITE_SEARCH", "WARNING", sid)
-            else:
-                db.log(campaign_id, "No clearly name-matched candidate website was found in the batch search.", "WEBSITE_SEARCH", "WARNING", sid)
+            with timing.measure("Supplier website fallback processing", campaign_id, sid) as supplier_span:
+                candidates = website_search.candidates_for(supplier, results)
+                candidates = [r for r in candidates if _safe_public_url(r['url']) and not _is_mic(r['url'])]
+                candidate_urls = list(dict.fromkeys(r['url'] for r in candidates))[:5]
+                verified = []
+                for url in candidate_urls:
+                    candidate_page = await context.new_page()
+                    try:
+                        await _safe_goto(candidate_page, url)
+                        if _is_mic(candidate_page.url) or not _safe_public_url(candidate_page.url) or await _challenge(candidate_page): continue
+                        # Never trust search snippets as proof of ownership.
+                        text = await candidate_page.locator("body").inner_text(timeout=5000)
+                        evidence = website_search.corroborate(supplier, text, candidate_page.url)
+                        if evidence:
+                            verified.append((candidate_page.url, evidence))
+                    except Exception:
+                        pass
+                    finally:
+                        try: await candidate_page.close()
+                        except Exception: pass
+                # Multiple conflicting candidates are reviewed rather than arbitrarily chosen.
+                hosts = {_host(url) for url, _ in verified}
+                if len(hosts) == 1:
+                    url, evidence = verified[0]
+                    website_page = await context.new_page()
+                    try:
+                        await _safe_goto(website_page, url)
+                        if not _same_supplier_site(website_page.url, _host(url)):
+                            raise RuntimeError("Corroborated candidate changed domain on reopening")
+                        if await _challenge(website_page):
+                            raise RuntimeError("Human verification appeared on candidate website")
+                        refreshed_text = await website_page.locator("body").inner_text(timeout=5000)
+                        evidence = website_search.corroborate(supplier, refreshed_text, website_page.url)
+                        if not evidence:
+                            raise RuntimeError("Search candidate could not be re-corroborated after reopening")
+                        db.update_supplier(sid, website_source="Tavily search; corroborated site", website_evidence="; ".join(evidence))
+                        db.log(campaign_id, f"Search-discovered website corroborated from public details: {website_page.url}; {'; '.join(evidence)}", "WEBSITE_SEARCH", supplier_id=sid)
+                        await _process_supplier_website(context, website_page, supplier, campaign_id, supplier.get('contact_page_url') or '', preserve_existing=preserve_existing)
+                    except Exception as exc:
+                        db.update_supplier(sid, status="WEBSITE_REVIEW_REQUIRED", error=f"Search candidate could not be safely inspected ({type(exc).__name__})", stage="Search candidate needs review")
+                    finally:
+                        for p in list(context.pages):
+                            if p is website_page:
+                                try: await p.close()
+                                except Exception: pass
+                elif candidate_urls:
+                    details = dict(supplier.get('contact_details') or {})
+                    details['website_candidates'] = candidate_urls
+                    db.update_supplier(sid, status="WEBSITE_REVIEW_REQUIRED", contact_details=details,
+                                       website_source="Tavily search; unverified", website_evidence="Company-name search results only; ownership not established",
+                                       error="Website candidates require manual verification; no automatic inquiry will be sent.", stage="Search candidates need review")
+                    db.log(campaign_id, f"{len(candidate_urls)} search candidate(s) need manual verification; no website was selected.", "WEBSITE_SEARCH", "WARNING", sid)
+                else:
+                    db.log(campaign_id, "No clearly name-matched candidate website was found in the batch search.", "WEBSITE_SEARCH", "WARNING", sid)
+                supplier_span.supplier_status()
+
 
 
 def _saved_retry_site(supplier: dict) -> bool:
@@ -1422,6 +1474,7 @@ def _navigation_failure_reason(exc: Exception, blocks: list[tuple[str, str]]) ->
     return ('browser navigation ' + match.group(1)) if match else ('browser navigation failed (' + type(exc).__name__ + ')')
 
 
+@timing.timed("Saved-site retry", campaign_arg=1, supplier_arg=2)
 async def _retry_saved_site(context, campaign_id: str, supplier: dict):
     """Retry on the saved site only, with guarded top-level navigation and a fresh form scan."""
     sid = supplier['id']
@@ -1553,16 +1606,18 @@ async def _run_saved_retries(context, campaign_id: str, ids: list[int]) -> list[
         if not claimed:
             db.log(campaign_id, f'Selected retry skipped supplier #{sid}: record or campaign changed', 'RETRY', 'WARNING', sid)
             continue
-        try:
-            db.log(campaign_id, 'Retrying from saved supplier site; Made-in-China will not be used for this supplier.', 'RETRY', supplier_id=sid)
-            await _retry_saved_site(context, campaign_id, supplier)
-        except Exception as exc:
-            current = db.get_supplier(sid)
-            if current and current['status'] not in ('HUMAN_VERIFICATION_REQUIRED','SKIPPED','SUBMITTED','SUBMISSION_UNCONFIRMED','MANUAL_ACTION_REQUIRED'):
-                db.update_supplier(sid, status='FAILED', stage='Saved-site retry failed', error=str(exc)[:600])
-            db.log(campaign_id, f'Saved-site retry stopped: {exc}', 'RETRY', 'ERROR', sid)
-        finally:
-            db.update_supplier(sid, processed_at=db.now())
+        with timing.measure("Supplier saved-site retry total", campaign_id, sid) as supplier_span:
+            try:
+                db.log(campaign_id, 'Retrying from saved supplier site; Made-in-China will not be used for this supplier.', 'RETRY', supplier_id=sid)
+                await _retry_saved_site(context, campaign_id, supplier)
+            except Exception as exc:
+                current = db.get_supplier(sid)
+                if current and current['status'] not in ('HUMAN_VERIFICATION_REQUIRED','SKIPPED','SUBMITTED','SUBMISSION_UNCONFIRMED','MANUAL_ACTION_REQUIRED'):
+                    db.update_supplier(sid, status='FAILED', stage='Saved-site retry failed', error=str(exc)[:600])
+                db.log(campaign_id, f'Saved-site retry stopped: {exc}', 'RETRY', 'ERROR', sid)
+            finally:
+                supplier_span.supplier_status()
+                db.update_supplier(sid, processed_at=db.now())
     return remaining
 
 
@@ -1576,12 +1631,70 @@ async def _finish_selected_retry(campaign_id: str):
     if result.rowcount: db.log(campaign_id, 'Selected supplier retry finished.', 'COMPLETE')
 
 
+@timing.timed("Made-in-China search to Supplier List", campaign_arg=2)
+async def _search_supplier_list(page, search_term: str, campaign_id: str):
+    if not _safe_public_url(page.url) or not _is_mic(page.url):
+        raise RuntimeError("Made-in-China search redirected outside the marketplace; stopped safely")
+    if await _challenge(page):
+        raise RuntimeError("Human verification appeared on Made-in-China search; stopped without bypassing it")
+
+    # Support both MIC landing states shown in the user's screenshots:
+    # a Products search header, or a dedicated Suppliers search screen.
+    search_fields = page.locator("input[placeholder*='keyword' i],textarea[placeholder*='keyword' i],input[aria-label*='search' i]")
+    search = None
+    search_mode = ""
+    for i in range(min(await search_fields.count(), 30)):
+        candidate = search_fields.nth(i)
+        try:
+            if not await candidate.is_visible(): continue
+            hint = " ".join((await candidate.get_attribute("placeholder") or "", await candidate.get_attribute("aria-label") or "", await candidate.get_attribute("name") or ""))
+            mode = _search_mode_from_hint(hint)
+            if mode:
+                search, search_mode = candidate, mode
+                break
+        except Exception: continue
+    if search is None:
+        raise RuntimeError("Could not determine whether Made-in-China opened Products search or Suppliers search; stopping safely")
+    if search_mode == "suppliers":
+        # The Suppliers tab is the intended mode for this landing variant.
+        if not await _click_exact_visible_text(page, "Suppliers"):
+            db.log(campaign_id, "Supplier-specific search field is active; no separate Suppliers tab control was available", "SEARCH", "WARNING")
+        # A tab click can replace the search field, so reacquire it after selection.
+        refreshed = page.locator("input[placeholder*='supplier' i],textarea[placeholder*='supplier' i],input[placeholder*='keyword' i]").first
+        if await refreshed.count() and await refreshed.is_visible(): search = refreshed
+    db.log(campaign_id, f"Detected Made-in-China {search_mode} landing search; searching for {search_term}", "SEARCH")
+    if not _safe_public_url(page.url) or not _is_mic(page.url):
+        raise RuntimeError("Made-in-China search redirected outside the marketplace; stopped safely")
+    await search.fill(search_term)
+    if await _challenge(page):
+        raise RuntimeError("Human verification appeared before Made-in-China search; stopped without bypassing it")
+    with timing.measure("Search results transition and network idle"):
+        if not await _click_exact_visible_text(page, "Search"):
+            await search.press("Enter")
+        try: await page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except PlaywrightTimeout: pass
+        try: await page.wait_for_load_state("networkidle", timeout=7000)
+        except PlaywrightTimeout: pass
+    # Product-search results contain Supplier List; the dedicated supplier search can already show it.
+    if not _safe_public_url(page.url) or not _is_mic(page.url) or await _challenge(page):
+        raise RuntimeError("Search redirected or verification appeared; stopped safely")
+    with timing.measure("Open Supplier List"):
+        if not await _click_exact_visible_text(page, "Supplier List"):
+            raise RuntimeError("Search completed, but the Supplier List tab was not found; no product advertisements were processed")
+        try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
+        except PlaywrightTimeout: pass
+    first_results_url = page.url
+    return first_results_url
+
+
+@timing.timed("Campaign worker", campaign_arg=0)
 async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None = None):
     c = db.campaign(campaign_id)
     if not c: return
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=not c.get("show_browser", False))
+            with timing.measure("Campaign browser startup"):
+                browser = await p.chromium.launch(headless=not c.get("show_browser", False))
             context = await browser.new_context(viewport={"width": 1440, "height": 1000}, locale="en-US", service_workers="block")
             await context.route("**/*", _guard_route)
             await context.route_web_socket("**/*", _block_websocket)
@@ -1604,55 +1717,7 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
                 db.log(campaign_id, f"Made-in-China navigation failed: {e}", "SEARCH", "ERROR")
                 db.set_campaign_state(campaign_id, "FAILED", str(e)); await browser.close(); return
 
-            if not _safe_public_url(page.url) or not _is_mic(page.url):
-                raise RuntimeError("Made-in-China search redirected outside the marketplace; stopped safely")
-            if await _challenge(page):
-                raise RuntimeError("Human verification appeared on Made-in-China search; stopped without bypassing it")
-
-            # Support both MIC landing states shown in the user's screenshots:
-            # a Products search header, or a dedicated Suppliers search screen.
-            search_fields = page.locator("input[placeholder*='keyword' i],textarea[placeholder*='keyword' i],input[aria-label*='search' i]")
-            search = None
-            search_mode = ""
-            for i in range(min(await search_fields.count(), 30)):
-                candidate = search_fields.nth(i)
-                try:
-                    if not await candidate.is_visible(): continue
-                    hint = " ".join((await candidate.get_attribute("placeholder") or "", await candidate.get_attribute("aria-label") or "", await candidate.get_attribute("name") or ""))
-                    mode = _search_mode_from_hint(hint)
-                    if mode:
-                        search, search_mode = candidate, mode
-                        break
-                except Exception: continue
-            if search is None:
-                raise RuntimeError("Could not determine whether Made-in-China opened Products search or Suppliers search; stopping safely")
-            if search_mode == "suppliers":
-                # The Suppliers tab is the intended mode for this landing variant.
-                if not await _click_exact_visible_text(page, "Suppliers"):
-                    db.log(campaign_id, "Supplier-specific search field is active; no separate Suppliers tab control was available", "SEARCH", "WARNING")
-                # A tab click can replace the search field, so reacquire it after selection.
-                refreshed = page.locator("input[placeholder*='supplier' i],textarea[placeholder*='supplier' i],input[placeholder*='keyword' i]").first
-                if await refreshed.count() and await refreshed.is_visible(): search = refreshed
-            db.log(campaign_id, f"Detected Made-in-China {search_mode} landing search; searching for {search_term}", "SEARCH")
-            if not _safe_public_url(page.url) or not _is_mic(page.url):
-                raise RuntimeError("Made-in-China search redirected outside the marketplace; stopped safely")
-            await search.fill(search_term)
-            if await _challenge(page):
-                raise RuntimeError("Human verification appeared before Made-in-China search; stopped without bypassing it")
-            if not await _click_exact_visible_text(page, "Search"):
-                await search.press("Enter")
-            try: await page.wait_for_load_state("domcontentloaded", timeout=15000)
-            except PlaywrightTimeout: pass
-            try: await page.wait_for_load_state("networkidle", timeout=7000)
-            except PlaywrightTimeout: pass
-            # Product-search results contain Supplier List; the dedicated supplier search can already show it.
-            if not _safe_public_url(page.url) or not _is_mic(page.url) or await _challenge(page):
-                raise RuntimeError("Search redirected or verification appeared; stopped safely")
-            if not await _click_exact_visible_text(page, "Supplier List"):
-                raise RuntimeError("Search completed, but the Supplier List tab was not found; no product advertisements were processed")
-            try: await page.wait_for_load_state("domcontentloaded", timeout=12000)
-            except PlaywrightTimeout: pass
-            first_results_url = page.url
+            first_results_url = await _search_supplier_list(page, search_term, campaign_id)
             await _save_screenshot(page, f"data/{campaign_id}-supplier-results.png", campaign_id, "DISCOVERY")
             if selected_supplier_ids is None:
                 page_for_profile = await _collect_supplier_pages(page, campaign_id, first_results_url)
@@ -1687,8 +1752,10 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
             pending_website_search = []
             for supplier in to_process:
                 c = db.campaign(campaign_id)
-                while c and c["state"] == "PAUSED":
-                    await asyncio.sleep(1); c = db.campaign(campaign_id)
+                if c and c["state"] == "PAUSED":
+                    with timing.checkpoint_pause():
+                        while c and c["state"] == "PAUSED":
+                            await asyncio.sleep(1); c = db.campaign(campaign_id)
                 if not c or c["state"] == "STOPPED": break
                 if selected_supplier_ids is None and finished_count >= c["target_count"]: break
                 sid = supplier["id"]
@@ -1704,110 +1771,112 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
                         continue
                 results_url = listing_page.url
                 claimed = False
-                try:
-                    profile_link = await _reidentify_supplier(listing_page, first_results_url, supplier, page_for_profile[_profile_key(supplier["profile_url"])])
-                    if profile_link is None:
-                        raise RuntimeError("Supplier name/profile link could not be re-identified on its Supplier List page; no Contact Now control will be used")
-                    if not await _discovery_can_continue(campaign_id): break
-                    results_url = listing_page.url
-                    reset_route = supplier["status"] in ("SEARCH_CHANGED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
-                    changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
-                    if reset_route and selected_supplier_ids is None:
-                        changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", supplier_emails=[], country="", website_source="", website_evidence="")
-                    if selected_supplier_ids is not None:
-                        eligible, rejected = select_retry_work(db.suppliers(campaign_id), db.send_attempts(campaign_id), [sid])
-                        if not eligible:
-                            db.log(campaign_id, f"Selected retry skipped supplier #{sid}: {rejected.get(sid, 'record changed')}", "RETRY", "WARNING", sid)
-                            continue
-                        claimed_row = _claim_selected_supplier(campaign_id, eligible[0], changes['stage'])
-                        if not claimed_row:
-                            db.log(campaign_id, f"Selected retry skipped supplier #{sid}: record changed during re-identification", "RETRY", "WARNING", sid)
-                            continue
-                    else:
-                        db.update_supplier(sid, **changes)
-                    claimed = True
-                    db.log(campaign_id, f"Clicking supplier name/profile link for {supplier['name']}", "SUPPLIER_PROFILE", supplier_id=sid)
-                    profile_page = await _open_supplier_profile(listing_page, context, profile_link, supplier, results_url)
-                    if (profile_page.url == results_url or not _is_mic(profile_page.url) or not _profile_url(profile_page.url)
-                            or _host(profile_page.url) != _host(supplier["profile_url"])):
-                        raise RuntimeError(f"Supplier name link and its profile URL did not open a Made-in-China supplier profile; destination: {profile_page.url}")
-                    if await _challenge(profile_page):
-                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
-                        db.log(campaign_id, "Human verification required on supplier profile", "SUPPLIER_PROFILE", "WARNING", sid); continue
-                    profile_emails = await _emails_from_page(profile_page, (c.get("reply_email", ""),))
-                    if profile_emails: db.update_supplier(sid, supplier_emails=_merge_supplier_emails(supplier.get("supplier_emails", []), profile_emails))
-                    await _save_screenshot(profile_page, f"data/{campaign_id}-supplier-{sid}-mic-profile.png", campaign_id, "SUPPLIER_PROFILE", sid)
-                    contact_tab, contact_tab_href = await _supplier_contact_us_tab(profile_page)
-                    if contact_tab is None:
-                        raise RuntimeError("Exact Contact Us tab was not found in the supplier profile navigation; Contact Now was not used")
-                    db.log(campaign_id, f"Clicking Contact Us tab on {supplier['name']} supplier profile (href: {contact_tab_href or '(tab control)'})", "MIC_CONTACT_US", supplier_id=sid)
-                    contact_page = await _click_and_resolve_page(profile_page, context, contact_tab)
-                    if not _is_mic(contact_page.url) or _host(contact_page.url) != _host(profile_page.url):
-                        raise RuntimeError(f"Supplier Contact Us tab left the expected supplier storefront: {contact_page.url}")
-                    if await _challenge(contact_page):
-                        db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
-                        db.log(campaign_id, "Human verification required on supplier Contact Us page", "MIC_CONTACT_US", "WARNING", sid); continue
-                    contact_url = contact_page.url
-                    await _save_screenshot(contact_page, f"data/{campaign_id}-supplier-{sid}-mic-contact.png", campaign_id, "MIC_CONTACT_US", sid)
-                    profile_text = ""
-                    try: profile_text = await contact_page.locator("body").inner_text(timeout=2500)
-                    except Exception: pass
-                    public_email = _public_email(profile_text, (c.get("reply_email", ""),))
-                    supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), await _emails_from_page(contact_page, (c.get("reply_email", ""),)))
-                    country_match = re.search(r"(?im)(?:country(?:\s*/\s*region)?|location)\s*[:：]\s*([A-Za-z][A-Za-z .-]{1,45})", profile_text)
-                    supplier_country = country_match.group(1).strip()[:100] if country_match else ""
-                    contact_details = _extract_contact_details(profile_text)
-                    if public_email: contact_details["email"] = public_email
-                    if supplier_emails: contact_details["email_addresses"] = [item["email"] for item in supplier_emails]
-                    if supplier_country: contact_details["country"] = supplier_country
-                    if selected_supplier_ids is not None:
-                        previous = db.get_supplier(sid) or {}
-                        contact_details = {**(previous.get("contact_details") or {}), **contact_details}
-                        public_email = public_email or previous.get("contact_email", "")
-                        supplier_country = supplier_country or previous.get("country", "")
-                    db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email,
-                                       supplier_emails=supplier_emails, country=supplier_country, contact_details=contact_details, stage="Supplier Contact Us tab opened")
-                    db.log(campaign_id, f"Supplier profile Contact Us page opened; captured {len(supplier_emails)} public email address(es) and {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
-                    website_control, website_href = await _official_website_link(contact_page)
-                    if website_control is None:
-                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, stage="External Website link not found")
-                        db.log(campaign_id, "Exact Website link was not found in the Showroom row on the supplier profile's Contact Us page", "WEBSITE", "WARNING", sid)
-                        pending_website_search.append(sid)
-                        continue
+                with timing.measure("Supplier processing including recovery", campaign_id, sid) as supplier_span:
                     try:
-                        website_page = await _open_external_supplier_website(contact_page, context, website_control, website_href)
-                        website = website_page.url
-                    except Exception as exc:
-                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", stage="Profile website navigation failed", error=f"Website navigation failed ({type(exc).__name__}); search fallback may help")
-                        db.log(campaign_id, f"Profile website navigation failed ({type(exc).__name__}); queued for website search if configured.", "WEBSITE", "WARNING", sid)
-                        pending_website_search.append(sid)
-                        continue
-                    if not _is_external_supplier_website(website, contact_url):
-                        db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, website_url=(supplier.get("website_url", "") if selected_supplier_ids is not None else ""), stage="Website link did not resolve externally")
-                        db.log(campaign_id, f"Clicked the exact Showroom-row Website control, but it did not resolve to an external supplier domain. Final URL: {website}; control href: {website_href or '(none)'}", "WEBSITE", "WARNING", sid)
-                        pending_website_search.append(sid)
-                        continue
-                    db.update_supplier(sid, website_source="Made-in-China profile Website link", website_evidence="Linked from the supplier's profile contact page")
-                    await _process_supplier_website(context, website_page, supplier, campaign_id, contact_url, preserve_existing=selected_supplier_ids is not None)
-                except Exception as e:
-                    current = db.get_supplier(sid)
-                    if current and current["status"] not in ("HUMAN_VERIFICATION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "SKIPPED", "SUBMITTED", "SUBMISSION_UNCONFIRMED", "MANUAL_ACTION_REQUIRED"):
-                        db.update_supplier(sid, status="FAILED", error=str(e)[:600], stage="Processing failed")
-                    db.log(campaign_id, f"Supplier processing error: {e}", "ERROR", "ERROR", sid)
-                finally:
-                    current = db.get_supplier(sid)
-                    if current and (selected_supplier_ids is None or claimed):
-                        db.update_supplier(sid, processed_at=db.now())
-                        if current["status"] not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED"): finished_count += 1
-                    # Keep the Supplier List visible for the next supplier, closing only auxiliary pages.
-                    for extra_page in list(context.pages):
-                        if extra_page is not listing_page:
-                            try: await extra_page.close()
-                            except Exception: pass
-                    if listing_page.url != results_url:
-                        try: await _safe_goto(listing_page, results_url)
-                        except Exception as restore_error:
-                            db.log(campaign_id, f"Could not restore Supplier List after {supplier['name']}: {restore_error}", "RECOVERY", "ERROR", sid)
+                        profile_link = await _reidentify_supplier(listing_page, first_results_url, supplier, page_for_profile[_profile_key(supplier["profile_url"])])
+                        if profile_link is None:
+                            raise RuntimeError("Supplier name/profile link could not be re-identified on its Supplier List page; no Contact Now control will be used")
+                        if not await _discovery_can_continue(campaign_id): break
+                        results_url = listing_page.url
+                        reset_route = supplier["status"] in ("SEARCH_CHANGED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "FORM_FOUND_FIELD_MAPPING_INCOMPLETE", "FORM_FOUND_NEEDS_REVIEW", "FORM_FOUND_VALIDATION_FAILED", "FORM_FOUND_DESTINATION_UNVERIFIED", "FORM_INACCESSIBLE")
+                        changes = {"status": "PROFILE_OPENED", "stage": "Clicking supplier name to open profile", "error": "", "attempts": supplier.get("attempts", 0) + 1}
+                        if reset_route and selected_supplier_ids is None:
+                            changes.update(contact_page_url="", website_url="", inquiry_form_url="", contact_details={}, contact_email="", supplier_emails=[], country="", website_source="", website_evidence="")
+                        if selected_supplier_ids is not None:
+                            eligible, rejected = select_retry_work(db.suppliers(campaign_id), db.send_attempts(campaign_id), [sid])
+                            if not eligible:
+                                db.log(campaign_id, f"Selected retry skipped supplier #{sid}: {rejected.get(sid, 'record changed')}", "RETRY", "WARNING", sid)
+                                continue
+                            claimed_row = _claim_selected_supplier(campaign_id, eligible[0], changes['stage'])
+                            if not claimed_row:
+                                db.log(campaign_id, f"Selected retry skipped supplier #{sid}: record changed during re-identification", "RETRY", "WARNING", sid)
+                                continue
+                        else:
+                            db.update_supplier(sid, **changes)
+                        claimed = True
+                        db.log(campaign_id, f"Clicking supplier name/profile link for {supplier['name']}", "SUPPLIER_PROFILE", supplier_id=sid)
+                        profile_page = await _open_supplier_profile(listing_page, context, profile_link, supplier, results_url)
+                        if (profile_page.url == results_url or not _is_mic(profile_page.url) or not _profile_url(profile_page.url)
+                                or _host(profile_page.url) != _host(supplier["profile_url"])):
+                            raise RuntimeError(f"Supplier name link and its profile URL did not open a Made-in-China supplier profile; destination: {profile_page.url}")
+                        if await _challenge(profile_page):
+                            db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
+                            db.log(campaign_id, "Human verification required on supplier profile", "SUPPLIER_PROFILE", "WARNING", sid); continue
+                        profile_emails = await _emails_from_page(profile_page, (c.get("reply_email", ""),))
+                        if profile_emails: db.update_supplier(sid, supplier_emails=_merge_supplier_emails(supplier.get("supplier_emails", []), profile_emails))
+                        await _save_screenshot(profile_page, f"data/{campaign_id}-supplier-{sid}-mic-profile.png", campaign_id, "SUPPLIER_PROFILE", sid)
+                        contact_tab, contact_tab_href = await _supplier_contact_us_tab(profile_page)
+                        if contact_tab is None:
+                            raise RuntimeError("Exact Contact Us tab was not found in the supplier profile navigation; Contact Now was not used")
+                        db.log(campaign_id, f"Clicking Contact Us tab on {supplier['name']} supplier profile (href: {contact_tab_href or '(tab control)'})", "MIC_CONTACT_US", supplier_id=sid)
+                        contact_page = await _click_and_resolve_page(profile_page, context, contact_tab)
+                        if not _is_mic(contact_page.url) or _host(contact_page.url) != _host(profile_page.url):
+                            raise RuntimeError(f"Supplier Contact Us tab left the expected supplier storefront: {contact_page.url}")
+                        if await _challenge(contact_page):
+                            db.update_supplier(sid, status="HUMAN_VERIFICATION_REQUIRED", error="Human verification challenge detected; no attempt to bypass.", stage="Verification required")
+                            db.log(campaign_id, "Human verification required on supplier Contact Us page", "MIC_CONTACT_US", "WARNING", sid); continue
+                        contact_url = contact_page.url
+                        await _save_screenshot(contact_page, f"data/{campaign_id}-supplier-{sid}-mic-contact.png", campaign_id, "MIC_CONTACT_US", sid)
+                        profile_text = ""
+                        try: profile_text = await contact_page.locator("body").inner_text(timeout=2500)
+                        except Exception: pass
+                        public_email = _public_email(profile_text, (c.get("reply_email", ""),))
+                        supplier_emails = _merge_supplier_emails(db.get_supplier(sid).get("supplier_emails", []), await _emails_from_page(contact_page, (c.get("reply_email", ""),)))
+                        country_match = re.search(r"(?im)(?:country(?:\s*/\s*region)?|location)\s*[:：]\s*([A-Za-z][A-Za-z .-]{1,45})", profile_text)
+                        supplier_country = country_match.group(1).strip()[:100] if country_match else ""
+                        contact_details = _extract_contact_details(profile_text)
+                        if public_email: contact_details["email"] = public_email
+                        if supplier_emails: contact_details["email_addresses"] = [item["email"] for item in supplier_emails]
+                        if supplier_country: contact_details["country"] = supplier_country
+                        if selected_supplier_ids is not None:
+                            previous = db.get_supplier(sid) or {}
+                            contact_details = {**(previous.get("contact_details") or {}), **contact_details}
+                            public_email = public_email or previous.get("contact_email", "")
+                            supplier_country = supplier_country or previous.get("country", "")
+                        db.update_supplier(sid, status="CONTACT_PAGE_FOUND", contact_page_url=contact_url, contact_email=public_email,
+                                           supplier_emails=supplier_emails, country=supplier_country, contact_details=contact_details, stage="Supplier Contact Us tab opened")
+                        db.log(campaign_id, f"Supplier profile Contact Us page opened; captured {len(supplier_emails)} public email address(es) and {len(contact_details)} labeled public contact detail(s)", "CONTACT_DETAILS", supplier_id=sid)
+                        website_control, website_href = await _official_website_link(contact_page)
+                        if website_control is None:
+                            db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, stage="External Website link not found")
+                            db.log(campaign_id, "Exact Website link was not found in the Showroom row on the supplier profile's Contact Us page", "WEBSITE", "WARNING", sid)
+                            pending_website_search.append(sid)
+                            continue
+                        try:
+                            website_page = await _open_external_supplier_website(contact_page, context, website_control, website_href)
+                            website = website_page.url
+                        except Exception as exc:
+                            db.update_supplier(sid, status="WEBSITE_NOT_FOUND", stage="Profile website navigation failed", error=f"Website navigation failed ({type(exc).__name__}); search fallback may help")
+                            db.log(campaign_id, f"Profile website navigation failed ({type(exc).__name__}); queued for website search if configured.", "WEBSITE", "WARNING", sid)
+                            pending_website_search.append(sid)
+                            continue
+                        if not _is_external_supplier_website(website, contact_url):
+                            db.update_supplier(sid, status="WEBSITE_NOT_FOUND", contact_page_url=contact_url, website_url=(supplier.get("website_url", "") if selected_supplier_ids is not None else ""), stage="Website link did not resolve externally")
+                            db.log(campaign_id, f"Clicked the exact Showroom-row Website control, but it did not resolve to an external supplier domain. Final URL: {website}; control href: {website_href or '(none)'}", "WEBSITE", "WARNING", sid)
+                            pending_website_search.append(sid)
+                            continue
+                        db.update_supplier(sid, website_source="Made-in-China profile Website link", website_evidence="Linked from the supplier's profile contact page")
+                        await _process_supplier_website(context, website_page, supplier, campaign_id, contact_url, preserve_existing=selected_supplier_ids is not None)
+                    except Exception as e:
+                        current = db.get_supplier(sid)
+                        if current and current["status"] not in ("HUMAN_VERIFICATION_REQUIRED", "WEBSITE_NOT_FOUND", "FORM_NOT_FOUND", "SKIPPED", "SUBMITTED", "SUBMISSION_UNCONFIRMED", "MANUAL_ACTION_REQUIRED"):
+                            db.update_supplier(sid, status="FAILED", error=str(e)[:600], stage="Processing failed")
+                        db.log(campaign_id, f"Supplier processing error: {e}", "ERROR", "ERROR", sid)
+                    finally:
+                        supplier_span.supplier_status()
+                        current = db.get_supplier(sid)
+                        if current and (selected_supplier_ids is None or claimed):
+                            db.update_supplier(sid, processed_at=db.now())
+                            if current["status"] not in ("DISCOVERED", "PROFILE_OPENED", "SEARCH_CHANGED"): finished_count += 1
+                        # Keep the Supplier List visible for the next supplier, closing only auxiliary pages.
+                        for extra_page in list(context.pages):
+                            if extra_page is not listing_page:
+                                try: await extra_page.close()
+                                except Exception: pass
+                        if listing_page.url != results_url:
+                            try: await _safe_goto(listing_page, results_url)
+                            except Exception as restore_error:
+                                db.log(campaign_id, f"Could not restore Supplier List after {supplier['name']}: {restore_error}", "RECOVERY", "ERROR", sid)
             await _run_website_search_fallback(context, campaign_id, pending_website_search, preserve_existing=selected_supplier_ids is not None)
             await context.close(); await browser.close()
             c = db.campaign(campaign_id)
@@ -2251,6 +2320,7 @@ async def _log_preparation_diagnostics(supplier_id: int, trace: dict, exc: Excep
         pass
 
 
+@timing.timed("Form preparation", supplier_arg=0)
 async def prepare_one(supplier_id: int, *, automatic: bool = False, background: bool = False):
     """Prepare campaign values for review or an authorized automatic send."""
     async with _prepared_lock(supplier_id):
@@ -2314,7 +2384,8 @@ async def _prepare_one_locked(supplier_id: int, *, automatic: bool = False, back
     try:
         trace['phase'] = 'opening_browser'
         pw = await async_playwright().start()
-        browser = await pw.chromium.launch(headless=not c.get("show_browser", False) if (automatic or background) else False)
+        with timing.measure("Form preparation browser startup"):
+            browser = await pw.chromium.launch(headless=not c.get("show_browser", False) if (automatic or background) else False)
         context = await browser.new_context(service_workers="block")
         await context.route_web_socket("**/*", _block_websocket)
         if automatic or background:
@@ -2680,6 +2751,7 @@ async def _live_form_issues(form, fields: dict) -> list[str]:
         return [...new Set(issues)].slice(0,20);
     }""", mappings)
 
+@timing.timed("Send checks and click workflow (delivery not verified)", supplier_arg=0)
 async def submit_one(supplier_id: int, *, automatic: bool = False):
     """Recheck a prepared form, claim and click at most once, and never auto-retry."""
     s = db.get_supplier(supplier_id)
@@ -2806,7 +2878,8 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
                 cur = conn.execute("INSERT INTO send_attempts(campaign_id,supplier_id,actor,click_state,outcome,timestamp) VALUES(?,?,'bbot','uncertain','unconfirmed',?)", (c["id"], supplier_id, db.now()))
                 attempt_id = cur.lastrowid
             clicked = True
-            await submit.click(timeout=7000, no_wait_after=True)
+            with timing.measure("Send control click (delivery not verified)"):
+                await submit.click(timeout=7000, no_wait_after=True)
             evidence = "Bbot Send click completed after required-field checks; delivery not verified."
             with db.connect() as conn:
                 conn.execute("UPDATE send_attempts SET click_state='observed',outcome='clicked',confirmation=? WHERE id=?", (evidence, attempt_id))
@@ -2836,12 +2909,15 @@ async def submit_one(supplier_id: int, *, automatic: bool = False):
 async def _wait_for_auto_campaign(campaign_id: str) -> bool:
     """Pause at safe checkpoints; stopping or withdrawing authorization prevents a click."""
     campaign = db.campaign(campaign_id)
-    while campaign and campaign["state"] == "PAUSED" and campaign.get("auto_submit_authorized"):
-        await asyncio.sleep(1)
-        campaign = db.campaign(campaign_id)
+    if campaign and campaign["state"] == "PAUSED" and campaign.get("auto_submit_authorized"):
+        with timing.checkpoint_pause():
+            while campaign and campaign["state"] == "PAUSED" and campaign.get("auto_submit_authorized"):
+                await asyncio.sleep(1)
+                campaign = db.campaign(campaign_id)
     return bool(campaign and campaign["state"] == "RUNNING" and campaign.get("submission_authorized") and campaign.get("auto_submit_authorized"))
 
 
+@timing.timed("Automatic preparation and send workflow (delivery not verified)", supplier_arg=0)
 async def automatic_submit_supplier(supplier_id: int):
     """Process one eligible supplier only under explicit campaign auto-send authorization."""
     supplier = db.get_supplier(supplier_id)

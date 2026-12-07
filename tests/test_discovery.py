@@ -35,8 +35,8 @@ class SupplierDiscoveryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = db.DB_PATH; db.DB_PATH = Path(self.tmp.name) / 'test.sqlite3'; db.init_db()
         async def snapshot(page):
-            from app.engine import _supplier_result_rows
-            rows = await _supplier_result_rows(page)
+            from app.engine import _supplier_result_rows, _supplier_result_rows_legacy
+            rows = await (_supplier_result_rows(page) if isinstance(_supplier_result_rows, AsyncMock) else _supplier_result_rows_legacy(page))
             return tuple((r.get('profile_link_index'),r['profile_url'],r.get('name','')) for r in rows)
         self.patches = [patch('app.engine._supplier_results_snapshot',side_effect=snapshot), patch('app.engine._SUPPLIER_STABLE_SECONDS',0.001), patch('app.engine._SUPPLIER_STABLE_POLL',0.001), patch('app.engine._SUPPLIER_STABLE_TIMEOUT',0.08)]
         for item in self.patches: item.start()

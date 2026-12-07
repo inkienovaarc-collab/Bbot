@@ -8,8 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from playwright.async_api import async_playwright
-from app import db
-from app.engine import _safe_goto, _collect_supplier_pages
+from app import db, timing
+from app.engine import _safe_goto, _collect_supplier_pages, _supplier_result_rows, _supplier_result_rows_legacy
 
 BASE = 'https://www.made-in-china.com'
 FIRST = BASE + '/companysearch.do?word=tractor&page=1'
@@ -48,9 +48,15 @@ class HybridWaitBrowserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_landing_search_is_ready_before_persistent_request(self):
         self.pages[BASE+'/']='<input placeholder="Search suppliers by keyword"><script>fetch("/background")</script>'
-        start=time.monotonic(); await _safe_goto(self.page,BASE+'/',wait_for_mic_search=True)
+        start=time.monotonic()
+        with timing.measure('fixture','c'):
+            await _safe_goto(self.page,BASE+'/',wait_for_mic_search=True)
         self.assertLess(time.monotonic()-start,2.5)
         self.assertTrue(await self.page.locator('input').is_visible())
+        with db.connect() as conn:
+            messages=[row['message'] for row in conn.execute("SELECT message FROM events WHERE stage='TIMING'")]
+        self.assertTrue(any('Navigation readiness wait' in item and 'SEARCH_READY' in item for item in messages))
+        self.assertTrue(any('Navigation to DOM content loaded' in item for item in messages))
 
     async def test_search_replaced_during_quiet_window_is_not_accepted_early(self):
         self.pages[BASE+'/']='''<input placeholder="Search suppliers by keyword"><script>
@@ -83,6 +89,19 @@ class HybridWaitBrowserTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError,'did not stabilize'):
                 await _collect_supplier_pages(self.page,'c',FIRST)
         self.assertEqual(db.suppliers('c'),[])
+
+    async def test_bulk_card_extraction_matches_legacy_filtering(self):
+        cards=''.join(card('v'+str(i)) for i in range(80))
+        cards+='''<div>Sponsored<br><a href="https://ad.en.made-in-china.com/">Ad Company</a><br>Business Type: Factory<br>Main Products: Bikes</div>
+            <div style="display:none"><a href="https://hidden.en.made-in-china.com/">Hidden Company</a><br>Business Type: Factory<br>Main Products: Bikes</div>
+            <div><a href="https://v0.en.made-in-china.com/?tracking=1">v0 Company</a><br>Business Type: Factory<br>Main Products: Bikes</div>
+            <div><span class="product-item"><a href="https://v81.en.made-in-china.com/">Bike Company</a></span><br>Business Type: Factory<br>Main Products: Bikes</div>'''
+        self.pages[FIRST]=cards
+        await self.page.goto(FIRST)
+        expected=await _supplier_result_rows_legacy(self.page)
+        actual=await _supplier_result_rows(self.page)
+        self.assertEqual(actual,expected)
+        self.assertEqual(len(actual),80)
 
     async def test_first_page_and_pagination_wait_for_late_cards(self):
         self.pages[FIRST]=f'''{card('one')}<div id="more"></div>

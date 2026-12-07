@@ -28,6 +28,7 @@ class CampaignNavigationTests(unittest.IsolatedAsyncioTestCase):
         self.page = await self.context.new_page()
         self.campaigns = {'one':campaign('one','First campaign'), 'two':campaign('two','Second campaign')}
         self.requests = []
+        self.event_records = []
         self.fail_once = set()
         self.delayed_id = None
         self.delay_started = asyncio.Event()
@@ -56,7 +57,7 @@ class CampaignNavigationTests(unittest.IsolatedAsyncioTestCase):
             parts=path.split('/')
             cid=parts[3]
             if len(parts)==5 and parts[4]=='events' and request.method=='GET':
-                return await route.fulfill(json=[])
+                return await route.fulfill(json=self.event_records)
             if len(parts)==4 and request.method=='DELETE':
                 self.campaigns.pop(cid,None)
                 return await route.fulfill(json={'deleted':True})
@@ -80,6 +81,17 @@ class CampaignNavigationTests(unittest.IsolatedAsyncioTestCase):
         await self.page.locator('#detailCampaignName').wait_for()
         self.assertEqual(await self.page.locator('#detailCampaignName').inner_text(),name)
         self.assertTrue(await self.page.locator('#campaignListView').is_hidden())
+
+    async def test_timing_log_shows_supplier_name_as_text(self):
+        self.campaigns['one']['suppliers']=[{'id':1,'name':'Vendor <b>One</b>','status':'FAILED','retry_eligible':True}]
+        self.event_records=[{'id':1,'supplier_id':1,'timestamp':'2026-12-01T00:00:00Z','level':'INFO','stage':'TIMING',
+                             'message':'Timing: Form preparation | active 1.23 s | checkpoint pause 0.00 s | returned'}]
+        await self.page.goto('https://fixture.test/?campaign=one')
+        row=self.page.locator('#logs .log-row').first
+        await row.wait_for()
+        self.assertIn('Supplier Vendor <b>One</b> · Timing: Form preparation',await row.inner_text())
+        self.assertEqual(await row.locator('b').count(),0)
+        self.assertTrue(all(method=='GET' for method,_ in self.requests),self.requests)
 
     async def test_reload_direct_link_and_browser_history(self):
         await self.open_list()

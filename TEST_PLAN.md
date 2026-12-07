@@ -99,3 +99,8 @@ Offline intercepted Chromium fixtures verify that an exact same-tab link to a sc
 ## Hybrid landing and supplier-result waits
 
 The optional `test_hybrid_wait_browser.py` intercepted Chromium fixtures cover a persistent request, delayed/replaced search input, redirect, ambiguous inputs, verification, delayed cards on the first and subsequent pages, disappearing or continually changing cards, and safe stops. They make no live requests or sends. Compare results against an authorized controlled site before live use: the one-second card quiet period is a heuristic, not proof that all asynchronous cards or later challenges have loaded. The existing bounded network-idle fallback remains for ambiguous landing controls; supplier forms and send authorization are not accelerated. The one-second stability check may add time per results page even when navigation is faster.
+
+
+## Timing diagnostics and card extraction
+
+`test_timing.py` verifies nested supplier-scoped timing, pause accounting at checkpoints, errors/cancellation without exception text, storage failure and database-lock isolation, and preservation of the campaign stage. The intercepted Chromium navigation fixture verifies search/readiness events and supplier names in the processing log; the boxless form fixture verifies preparation, send-check and click timings without a live request or real supplier send. Compare the optimized supplier-card snapshot against the earlier individual-read extraction, including 80 cards, hidden and sponsored cards, duplicate profiles and product links. Tests do not prove live-site performance or delivery. `returned` is not a success or delivery signal; nested timing spans overlap and checkpoint pause accounting is approximate.

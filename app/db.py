@@ -137,6 +137,19 @@ def log(campaign_id: str, message: str, stage: str = "", level: str = "INFO", su
         c.execute("UPDATE campaigns SET stage=?,updated_at=? WHERE id=?", (stage or "Idle", now(), campaign_id))
 
 
+def log_timing(campaign_id: str, supplier_id: int | None, message: str):
+    """Append a timing event without changing the campaign's current stage."""
+    # Timing is optional: never wait behind an active writer and slow the worker.
+    conn = sqlite3.connect(DB_PATH, timeout=0)
+    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("INSERT INTO events(campaign_id,supplier_id,timestamp,level,stage,message) VALUES(?,?,?,?,?,?)",
+                     (campaign_id, supplier_id, now(), "INFO", "TIMING", message))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def campaign(campaign_id: str):
     with connect() as c:
         return rowdict(c.execute("SELECT * FROM campaigns WHERE id=?", (campaign_id,)).fetchone())
