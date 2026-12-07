@@ -211,11 +211,72 @@ def _refresh_saved_form_values(fields: dict, campaign: dict) -> dict:
     return fields
 
 
-async def _safe_goto(page, url: str):
+async def _mic_search_snapshot(page):
+    """Return one unambiguous live search control and its non-sensitive identity."""
+    if not _safe_public_url(page.url) or not _is_mic(page.url) or await _challenge(page): return None
+    candidates = page.locator("input[placeholder*='keyword' i],textarea[placeholder*='keyword' i],input[aria-label*='search' i]")
+    matches = []
+    for index in range(min(await candidates.count(), 30)):
+        candidate = candidates.nth(index)
+        try:
+            if not await candidate.is_visible() or not await candidate.is_enabled(): continue
+            attrs = tuple([await candidate.get_attribute(key) or '' for key in ('placeholder', 'aria-label', 'name')])
+            mode = _search_mode_from_hint(' '.join(attrs))
+            if not mode: continue
+            box = await candidate.bounding_box(timeout=1000)
+            handle = await candidate.element_handle(timeout=1000)
+            if not box or not handle: continue
+            matches.append((handle, (page.url, mode, attrs, tuple(round(box[k], 1) for k in ('x','y','width','height')))))
+        except Exception:
+            continue
+    if len(matches) != 1:
+        for handle, _ in matches: await handle.dispose()
+        return None
+    return matches[0]
+
+
+async def _wait_for_stable_mic_search(page):
+    """Accelerate only a unique, unchanged, enabled search input on MIC."""
+    while True:
+        first = second = None
+        try:
+            first = await _mic_search_snapshot(page)
+            if first:
+                await asyncio.sleep(0.35)
+                second = await _mic_search_snapshot(page)
+                if second and first[1] == second[1] and await page.evaluate('([a,b]) => a === b', [first[0], second[0]]):
+                    return True
+        except Exception:
+            pass  # A navigating/replaced document must use the normal wait.
+        finally:
+            for snapshot in (first, second):
+                if snapshot:
+                    try: await snapshot[0].dispose()
+                    except Exception: pass
+        await asyncio.sleep(0.2)
+
+
+async def _safe_goto(page, url: str, *, wait_for_mic_search: bool = False):
     if not _safe_public_url(url): raise ValueError("Blocked non-public or non-HTTP(S) navigation target")
     response = await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-    try: await page.wait_for_load_state("networkidle", timeout=7000)
-    except PlaywrightTimeout: pass
+    async def idle():
+        try: await page.wait_for_load_state("networkidle", timeout=7000)
+        except PlaywrightTimeout: pass
+    if not wait_for_mic_search or not _is_mic(url):
+        await idle()
+    else:
+        # Race only the landing search control against the existing idle wait.
+        # Forms and all other navigation continue to wait as before.
+        idle_task = asyncio.create_task(idle())
+        ready_task = asyncio.create_task(_wait_for_stable_mic_search(page))
+        try:
+            done, _ = await asyncio.wait((idle_task, ready_task), return_when=asyncio.FIRST_COMPLETED)
+            if ready_task not in done or ready_task.cancelled() or ready_task.exception() or not ready_task.result():
+                await idle_task
+        finally:
+            for task in (idle_task, ready_task):
+                if not task.done(): task.cancel()
+            await asyncio.gather(idle_task, ready_task, return_exceptions=True)
     return response
 
 
@@ -224,12 +285,16 @@ async def _click_exact_visible_text(page, text: str) -> bool:
     for i in range(min(await candidates.count(), 30)):
         el = candidates.nth(i)
         try:
-            if await el.is_visible() and await el.is_enabled():
-                await el.click(timeout=5000)
-                try: await page.wait_for_load_state("domcontentloaded", timeout=10000)
-                except PlaywrightTimeout: pass
-                return True
-        except Exception: continue
+            ready = await el.is_visible() and await el.is_enabled()
+        except Exception:
+            continue
+        if not ready: continue
+        # A timeout or navigation error can happen after the click was sent.
+        # Propagate it rather than clicking another match or pressing Enter.
+        await el.click(timeout=5000)
+        try: await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except PlaywrightTimeout: pass
+        return True
     return False
 
 
@@ -417,6 +482,83 @@ async def _next_supplier_control(page, first_url: str):
     return None
 
 
+_SUPPLIER_STABLE_SECONDS = 1.0
+_SUPPLIER_STABLE_POLL = 0.25
+_SUPPLIER_STABLE_TIMEOUT = 7.0
+
+
+async def _supplier_results_snapshot(page) -> tuple:
+    """Take a fast read-only snapshot of all identifiable supplier cards."""
+    script = """anchors => {
+          const inspect = (""" + _SUPPLIER_CARD_INFO + """);
+          return anchors.map((a, index) => {
+            const rect=a.getBoundingClientRect(), style=getComputedStyle(a);
+            if (!rect.width || !rect.height || style.visibility === 'hidden' || style.visibility === 'collapse') return null;
+            const card=inspect(a);
+            return card ? {index, href:a.getAttribute('href') || '', text:(a.innerText || '').trim(), aria:a.getAttribute('aria-label') || '', card} : null;
+          }).filter(Boolean);
+        }"""
+    raw = await page.locator('a[href]').evaluate_all(script)
+    result, seen = [], set()
+    for item in raw:
+        href = urljoin(page.url, item.get('href') or '')
+        if not _safe_public_url(href) or not _profile_url(href): continue
+        parsed = urlparse(href)
+        if parsed.path.lower().rstrip('/').endswith('contact-info.html'): continue
+        name = _supplier_name_from_link_text(item.get('text') or '', item.get('aria') or '')
+        if not _listing_supplier_name(name, item.get('card') or {}): continue
+        profile = parsed._replace(query='', fragment='').geturl().rstrip('/')
+        key = _profile_key(profile)
+        if key in seen: continue
+        seen.add(key)
+        result.append((item['index'], profile, name))
+    return tuple(result)
+
+
+async def _wait_for_stable_supplier_results(page, campaign_id: str, first_url: str):
+    """Wait for the entire identifiable card set to remain unchanged, then recheck it."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _SUPPLIER_STABLE_TIMEOUT
+    previous = None
+    stable_since = None
+    saw_candidates = False
+    saw_errors = False
+    while True:
+        if not await _discovery_can_continue(campaign_id): return None
+        if not _same_supplier_results_route(page.url, first_url):
+            raise RuntimeError("Supplier discovery left the original search; stopped safely")
+        if await _challenge(page): raise RuntimeError("Human verification appeared during supplier discovery; stopped without bypassing it")
+        try:
+            snapshot = await _supplier_results_snapshot(page)
+        except Exception:
+            saw_errors = True
+            snapshot = None  # Document replacement while navigating: retry.
+        now = loop.time()
+        if snapshot:
+            saw_candidates = True
+            if snapshot != previous:
+                previous, stable_since = snapshot, now
+            elif stable_since is not None and now - stable_since >= _SUPPLIER_STABLE_SECONDS:
+                rows = await _supplier_result_rows(page)
+                # Never commit a mix of cards from a changing document.
+                check = await _supplier_results_snapshot(page)
+                extracted = tuple((r.get('profile_link_index'), r['profile_url'], r.get('name','')) for r in rows)
+                if check == snapshot and extracted == snapshot:
+                    if not await _discovery_can_continue(campaign_id): return None
+                    if not _same_supplier_results_route(page.url, first_url) or await _challenge(page):
+                        raise RuntimeError("Supplier results changed or verification appeared; stopped safely")
+                    return rows
+                previous, stable_since = None, None
+        else:
+            previous, stable_since = None, None
+        if now >= deadline:
+            if saw_candidates or saw_errors:
+                raise RuntimeError("Supplier results did not stabilize; stopped rather than process an incomplete list")
+            # Preserve the existing no-results behavior after the bounded wait.
+            return []
+        await asyncio.sleep(min(_SUPPLIER_STABLE_POLL, max(0, deadline - now)))
+
+
 def _listing_signature(rows: list[dict]) -> tuple:
     return tuple(sorted(_profile_key(row['profile_url']) for row in rows))
 
@@ -466,7 +608,8 @@ async def _collect_supplier_pages(page, campaign_id: str, first_url: str) -> dic
         if not _same_supplier_results_route(page.url, first_url):
             raise RuntimeError("Supplier discovery left the original search; stopped safely")
         if await _challenge(page): raise RuntimeError("Human verification appeared during supplier discovery; stopped without bypassing it")
-        rows = await _supplier_result_rows(page)
+        rows = await _wait_for_stable_supplier_results(page, campaign_id, first_url)
+        if rows is None: return None
         signature = _listing_signature(rows)
         if signature in seen_pages:
             raise RuntimeError("Repeated supplier page or unrecognizable results detected; stopped pagination to avoid a loop")
@@ -1455,11 +1598,16 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
             search_term = (c.get("product") or "").strip()
             db.log(campaign_id, f"Opening Made-in-China search for: {search_term}", "SEARCH")
             try:
-                await _safe_goto(page, MIC)
+                await _safe_goto(page, MIC, wait_for_mic_search=True)
                 await _save_screenshot(page, f"data/{campaign_id}-search.png", campaign_id, "SEARCH")
             except Exception as e:
                 db.log(campaign_id, f"Made-in-China navigation failed: {e}", "SEARCH", "ERROR")
                 db.set_campaign_state(campaign_id, "FAILED", str(e)); await browser.close(); return
+
+            if not _safe_public_url(page.url) or not _is_mic(page.url):
+                raise RuntimeError("Made-in-China search redirected outside the marketplace; stopped safely")
+            if await _challenge(page):
+                raise RuntimeError("Human verification appeared on Made-in-China search; stopped without bypassing it")
 
             # Support both MIC landing states shown in the user's screenshots:
             # a Products search header, or a dedicated Suppliers search screen.
@@ -1486,7 +1634,11 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
                 refreshed = page.locator("input[placeholder*='supplier' i],textarea[placeholder*='supplier' i],input[placeholder*='keyword' i]").first
                 if await refreshed.count() and await refreshed.is_visible(): search = refreshed
             db.log(campaign_id, f"Detected Made-in-China {search_mode} landing search; searching for {search_term}", "SEARCH")
+            if not _safe_public_url(page.url) or not _is_mic(page.url):
+                raise RuntimeError("Made-in-China search redirected outside the marketplace; stopped safely")
             await search.fill(search_term)
+            if await _challenge(page):
+                raise RuntimeError("Human verification appeared before Made-in-China search; stopped without bypassing it")
             if not await _click_exact_visible_text(page, "Search"):
                 await search.press("Enter")
             try: await page.wait_for_load_state("domcontentloaded", timeout=15000)
@@ -1494,6 +1646,8 @@ async def run_campaign(campaign_id: str, selected_supplier_ids: list[int] | None
             try: await page.wait_for_load_state("networkidle", timeout=7000)
             except PlaywrightTimeout: pass
             # Product-search results contain Supplier List; the dedicated supplier search can already show it.
+            if not _safe_public_url(page.url) or not _is_mic(page.url) or await _challenge(page):
+                raise RuntimeError("Search redirected or verification appeared; stopped safely")
             if not await _click_exact_visible_text(page, "Supplier List"):
                 raise RuntimeError("Search completed, but the Supplier List tab was not found; no product advertisements were processed")
             try: await page.wait_for_load_state("domcontentloaded", timeout=12000)

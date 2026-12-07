@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock
 
 from playwright.async_api import async_playwright
-from app.engine import _click_and_resolve_page, _safe_goto
+from app.engine import _click_and_resolve_page, _safe_goto, _click_exact_visible_text
 
 
 class NavigationUnitTests(unittest.IsolatedAsyncioTestCase):
@@ -17,6 +17,17 @@ class NavigationUnitTests(unittest.IsolatedAsyncioTestCase):
         page.wait_for_load_state.assert_awaited_once_with('networkidle',timeout=7000)
         with self.assertRaises(ValueError): await _safe_goto(page,'http://127.0.0.1/contact')
         self.assertEqual(page.goto.await_count,1)
+
+    async def test_exact_control_click_failure_never_tries_another_match(self):
+        page=MagicMock(); matches=MagicMock(); page.get_by_text.return_value=matches
+        matches.count=AsyncMock(return_value=2)
+        first=MagicMock(); first.is_visible=AsyncMock(return_value=True); first.is_enabled=AsyncMock(return_value=True)
+        first.click=AsyncMock(side_effect=RuntimeError('ambiguous click timeout'))
+        second=MagicMock(); second.click=AsyncMock()
+        matches.nth.side_effect=[first,second]
+        with self.assertRaisesRegex(RuntimeError,'ambiguous click timeout'):
+            await _click_exact_visible_text(page,'Search')
+        first.click.assert_awaited_once(); second.click.assert_not_awaited()
 
     async def test_click_failure_cleans_up_listeners_without_second_click(self):
         page=MagicMock(); page.url='https://vendor.example/'; page.main_frame=object()

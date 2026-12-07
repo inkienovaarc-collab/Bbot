@@ -34,10 +34,18 @@ class SupplierDiscoveryTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.old = db.DB_PATH; db.DB_PATH = Path(self.tmp.name) / 'test.sqlite3'; db.init_db()
+        async def snapshot(page):
+            from app.engine import _supplier_result_rows
+            rows = await _supplier_result_rows(page)
+            return tuple((r.get('profile_link_index'),r['profile_url'],r.get('name','')) for r in rows)
+        self.patches = [patch('app.engine._supplier_results_snapshot',side_effect=snapshot), patch('app.engine._SUPPLIER_STABLE_SECONDS',0.001), patch('app.engine._SUPPLIER_STABLE_POLL',0.001), patch('app.engine._SUPPLIER_STABLE_TIMEOUT',0.08)]
+        for item in self.patches: item.start()
         with db.connect() as c:
             c.execute("INSERT INTO campaigns(id,name,product,target_count,company,inquiry_message,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
                       ('c1','Campaign','tractor tyre',1,'Buyer','Please quote.','RUNNING',db.now(),db.now()))
-    def tearDown(self): db.DB_PATH = self.old; self.tmp.cleanup()
+    def tearDown(self):
+        for item in reversed(self.patches): item.stop()
+        db.DB_PATH = self.old; self.tmp.cleanup()
 
     def test_only_supplier_name_in_real_card_not_product_ad_navigation_or_contact(self):
         card = {'supplier_card':True,'first_line':'Forway Wheel Co., Ltd','name_heading':False,'product_link':False,'sponsored':False}

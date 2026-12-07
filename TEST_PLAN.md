@@ -94,3 +94,8 @@ The intercepted browser fixture verifies refreshing a campaign, opening its URL 
 ## Navigation wait performance
 
 Offline intercepted Chromium fixtures verify that an exact same-tab link to a script-free page completes without the full popup timeout and clicks exactly once. Immediate and delayed popups, JavaScript redirects, inline load handlers, frames, and ambiguous scripted controls retain correct popup resolution and the bounded wait. A delayed form fixture verifies that network-idle protection remains in place. These are local fixtures; actual supplier timings and site behavior were not tested.
+
+
+## Hybrid landing and supplier-result waits
+
+The optional `test_hybrid_wait_browser.py` intercepted Chromium fixtures cover a persistent request, delayed/replaced search input, redirect, ambiguous inputs, verification, delayed cards on the first and subsequent pages, disappearing or continually changing cards, and safe stops. They make no live requests or sends. Compare results against an authorized controlled site before live use: the one-second card quiet period is a heuristic, not proof that all asynchronous cards or later challenges have loaded. The existing bounded network-idle fallback remains for ambiguous landing controls; supplier forms and send authorization are not accelerated. The one-second stability check may add time per results page even when navigation is faster.
