@@ -90,3 +90,7 @@ An intercepted form with an input named `id` verifies real form attributes rathe
 ## Campaign view navigation
 
 The intercepted browser fixture verifies refreshing a campaign, opening its URL directly, Back/Forward and in-app navigation, missing or deleted campaigns, recovery after a temporary API error, and changing views while an earlier request is pending. Only local mocked API requests are used; refresh/navigation does not start a campaign, retry a supplier or submit an inquiry.
+
+## Navigation wait performance
+
+Offline intercepted Chromium fixtures verify that an exact same-tab link to a script-free page completes without the full popup timeout and clicks exactly once. Immediate and delayed popups, JavaScript redirects, inline load handlers, frames, and ambiguous scripted controls retain correct popup resolution and the bounded wait. A delayed form fixture verifies that network-idle protection remains in place. These are local fixtures; actual supplier timings and site behavior were not tested.

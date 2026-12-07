@@ -84,6 +84,8 @@ The product/search phrase is used for supplier discovery and is not added to the
 - Playwright discovery, profile/contact/site inspection, form selection/mapping, prepare-only flow, guarded one-at-a-time submission: `app/engine.py`.
 - Automated unit tests: `tests/` (`python -m unittest discover -s tests -v`).
 
+For straightforward same-tab links, Bbot can finish popup resolution early when the exact destination loads without scripts, inline event handlers, embedded frames or refresh redirects. Ambiguous/scripted pages retain the full popup wait. Network-idle waits and all navigation, verification, and submission checks are unchanged; actual speed depends on the sites involved.
+
 The live parser uses DOM anchors and visible text rather than coordinates. It filters candidate links to Made-in-China company/supplier page patterns and rejects external marketplace/social domains when identifying a supplier site. Website/form identification and success text are heuristic, not a substitute for human review.
 
 ## Validation performed in this workspace (2026-12-01)

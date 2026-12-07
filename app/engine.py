@@ -613,21 +613,92 @@ def _choose_supplier_work(existing: list[dict], page_for_profile: dict) -> tuple
 
 
 async def _click_and_resolve_page(page, context, locator):
-    """Click exactly once; return a popup page if one opens, otherwise the current page."""
+    """Click once, prioritizing popups; finish early only for an exact same-tab link.
+
+    Ambiguous controls, redirects, and script-bearing destination documents keep
+    the original bounded popup wait. Only an exact same-tab link whose loaded
+    destination has no scripts, embedded frames, inline handlers, or refresh can finish early. A short grace period gives
+    an accompanying popup precedence.
+    """
     previous_url = page.url
     previous_pages = set(context.pages)
+    expected_url = ''
+    try:
+        href = await locator.get_attribute('href', timeout=1000) or ''
+        target = (await locator.get_attribute('target', timeout=1000) or '').strip().casefold()
+        resolved = urljoin(previous_url, href)
+        # Only a real, different HTTP(S) href with a self target is unambiguous.
+        # Script controls, same-page fragments, and unknown targets stay on the
+        # slower popup-resolution path.
+        if (href and target in ('', '_self') and _safe_public_url(resolved)
+                and urlparse(resolved)._replace(fragment='').geturl() != urlparse(previous_url)._replace(fragment='').geturl()):
+            expected_url = urlparse(resolved)._replace(fragment='').geturl()
+    except Exception:
+        pass
+    loop = asyncio.get_running_loop()
+    popup_future = loop.create_future()
+    nav_future = loop.create_future()
+    deadline = loop.time() + 3.5
+
+    def on_popup(candidate):
+        if not popup_future.done(): popup_future.set_result(candidate)
+
+    def on_navigation(frame):
+        try:
+            if (expected_url and frame == page.main_frame and
+                    urlparse(frame.url)._replace(fragment='').geturl() == expected_url and not nav_future.done()):
+                nav_future.set_result(True)
+        except Exception:
+            pass
+
+    page.on('popup', on_popup)
+    page.on('framenavigated', on_navigation)
     popup_page = None
     try:
-        async with page.expect_popup(timeout=3500) as popup:
+        try:
             await locator.click(timeout=7000)
-        popup_page = await popup.value
-    except PlaywrightTimeout:
-        # The click already happened. Never click a second time just because no popup opened.
-        pass
-    if popup_page is None:
-        new_pages = [candidate for candidate in context.pages if candidate not in previous_pages]
-        if new_pages:
-            popup_page = new_pages[-1]
+        except PlaywrightTimeout:
+            # The click may already have happened; never click again here.
+            pass
+        remaining = max(0, deadline - loop.time())
+        if remaining and not popup_future.done() and not nav_future.done():
+            await asyncio.wait((popup_future, nav_future), timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+        if nav_future.done() and not popup_future.done():
+            async def exact_script_free_document():
+                try:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0: return False
+                    await page.wait_for_load_state('domcontentloaded', timeout=max(1, int(remaining * 1000)))
+                    if urlparse(page.url)._replace(fragment='').geturl() != expected_url: return False
+                    remaining = deadline - loop.time()
+                    if remaining <= 0: return False
+                    return bool(await asyncio.wait_for(page.evaluate("""() => {
+                        if (document.scripts.length || document.querySelector('iframe,frame,object,embed,meta[http-equiv="refresh" i]')) return false;
+                        return ![document.documentElement, ...document.querySelectorAll('*')].filter(Boolean)
+                            .some(el => [...el.attributes].some(attr => /^on/i.test(attr.name)));
+                    }"""), timeout=remaining))
+                except Exception:
+                    return False
+            # A script-bearing destination could open a popup later; it retains
+            # the full wait. Redirects, including client-side ones, also fall
+            # back rather than treating an intermediate URL as the destination.
+            fast = await exact_script_free_document()
+            remaining = max(0, deadline - loop.time())
+            if fast and remaining:
+                await asyncio.wait((popup_future,), timeout=min(0.25, remaining))
+                fast = not popup_future.done() and await exact_script_free_document()
+            remaining = max(0, deadline - loop.time())
+            if not fast and remaining and not popup_future.done():
+                await asyncio.wait((popup_future,), timeout=remaining)
+        if popup_future.done(): popup_page = popup_future.result()
+        if popup_page is None:
+            new_pages = [candidate for candidate in context.pages if candidate not in previous_pages]
+            if new_pages: popup_page = new_pages[-1]
+    finally:
+        page.remove_listener('popup', on_popup)
+        page.remove_listener('framenavigated', on_navigation)
+        for future in (popup_future, nav_future):
+            if not future.done(): future.cancel()
     destination = popup_page or page
     if destination is page and page.url != previous_url:
         try: await page.wait_for_load_state("domcontentloaded", timeout=10000)
